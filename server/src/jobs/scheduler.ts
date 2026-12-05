@@ -27,11 +27,48 @@ import { getNairobiBusinessDate } from '../utils/time.js';
  * - Creates OPENING_CARRYOVER acknowledgments for active assignments
  * - NEVER inserts SHRINKAGE stock movements (shrinkage is derived on read only).
  */
+function normalizePlateKey(plate?: string | null): string {
+  return (plate || '').replace(/\s+/g, '').toUpperCase() || 'DEFAULT';
+}
+
 export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessDate()) {
-  const activeBatches = await db
+  const allActiveBatches = await db
     .select()
     .from(truckBatches)
-    .where(and(eq(truckBatches.status, 'ACTIVE'), lt(truckBatches.businessDate, today)));
+    .where(eq(truckBatches.status, 'ACTIVE'));
+
+  const plateByBatchId = new Map<string, string>();
+  for (const b of allActiveBatches) {
+    plateByBatchId.set(b.id, normalizePlateKey(b.truckPlate));
+  }
+
+  const [todayExpenses, allCategories] = await Promise.all([
+    db.select().from(dailyExpenses).where(eq(dailyExpenses.businessDate, today)),
+    db.select().from(expenseCategories),
+  ]);
+
+  const catCodeById = new Map<string, string>();
+  for (const c of allCategories) {
+    catCodeById.set(c.id, c.code.toUpperCase());
+  }
+
+  // Deduplicate Day 2+ NCC and recurring truck fees across batches sharing one truck plate
+  const chargedNccTrucks = new Set<string>();
+  const chargedRecurringTrucks = new Set<string>();
+
+  for (const exp of todayExpenses) {
+    const plate = plateByBatchId.get(exp.batchId);
+    if (!plate) continue;
+    const code = catCodeById.get(exp.categoryId) ?? '';
+    const truckKey = `${exp.masterId}::${plate}`;
+    if (code === 'NCC_CESS' || code === 'DEMURRAGE') {
+      chargedNccTrucks.add(truckKey);
+    } else if (code) {
+      chargedRecurringTrucks.add(`${truckKey}::${code}`);
+    }
+  }
+
+  const activeBatches = allActiveBatches.filter((b) => b.businessDate < today);
 
   for (const batch of activeBatches) {
     const nextDay = batch.dayNumber + 1;
@@ -41,6 +78,7 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
       .where(eq(truckBatches.id, batch.id));
 
     if (!batch.trucksDepartedAt) {
+      const truckKey = `${batch.masterId}::${normalizePlateKey(batch.truckPlate)}`;
       const [tariff] = await db
         .select()
         .from(nccTariffs)
@@ -57,7 +95,7 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
       const dailyFeeCents = tariff?.dailyFeeCents ?? 100000;
       const maxDays = tariff?.defaultMaxDays ?? 4;
 
-      if (nextDay <= maxDays || batch.isNegotiatedExtension) {
+      if ((nextDay <= maxDays || batch.isNegotiatedExtension) && !chargedNccTrucks.has(truckKey)) {
         const [nccCat] = await db
           .select()
           .from(expenseCategories)
@@ -74,7 +112,7 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
             batchId: batch.id,
             categoryId: nccCat.id,
             businessDate: today,
-            description: `Day ${nextDay} NCC Market Fee (flat daily rate)`,
+            description: `Day ${nextDay} NCC Market Fee (${batch.truckPlate} flat daily rate)`,
             amountCents: dailyFeeCents,
             paidVia: 'CASH',
             isPaid: true,
@@ -82,6 +120,7 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
             addedByType: 'SYSTEM',
             addedById: batch.masterId,
           });
+          chargedNccTrucks.add(truckKey);
         }
       }
 
@@ -95,6 +134,8 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
           )
         );
       for (const re of recExpenses) {
+        const recurringKey = `${truckKey}::${re.categoryCode.toUpperCase()}`;
+        if (chargedRecurringTrucks.has(recurringKey)) continue;
         const [cat] = await db
           .select()
           .from(expenseCategories)
@@ -111,7 +152,7 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
             batchId: batch.id,
             categoryId: cat.id,
             businessDate: today,
-            description: `Day ${nextDay} Recurring ${cat.label}`,
+            description: `Day ${nextDay} Recurring ${cat.label} (${batch.truckPlate})`,
             amountCents: re.amountCents,
             paidVia: 'CASH',
             isPaid: true,
@@ -119,6 +160,7 @@ export async function runMidnightRollover(db: AppDb, today = getNairobiBusinessD
             addedByType: 'SYSTEM',
             addedById: batch.masterId,
           });
+          chargedRecurringTrucks.add(recurringKey);
         }
       }
     }

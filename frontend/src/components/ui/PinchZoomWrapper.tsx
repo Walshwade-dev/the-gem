@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PanResponder, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppStore } from '../../store/useAppStore';
@@ -6,6 +6,13 @@ import { TextScaleContext } from '../../utils/setupTextZoom';
 
 interface PinchZoomWrapperProps {
   children: React.ReactNode;
+}
+
+type ZoomVisEvent = 'start' | 'end' | 'bump' | 'hide';
+const zoomVisListeners = new Set<(evt: ZoomVisEvent) => void>();
+
+function emitZoomVis(evt: ZoomVisEvent) {
+  zoomVisListeners.forEach((fn) => fn(evt));
 }
 
 function getTouchDistance(touches: ReadonlyArray<{ pageX: number; pageY: number }>): number {
@@ -38,6 +45,9 @@ export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) 
         onMoveShouldSetPanResponderCapture: (evt) => evt.nativeEvent.touches.length === 2,
         onPanResponderTerminationRequest: (evt) => evt.nativeEvent.touches.length < 2,
         onPanResponderGrant: (evt) => {
+          if (evt.nativeEvent.touches.length === 2) {
+            emitZoomVis('start');
+          }
           const dist = getTouchDistance(evt.nativeEvent.touches);
           if (dist > 0) {
             startDistRef.current = dist;
@@ -46,6 +56,7 @@ export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) 
         },
         onPanResponderMove: (evt) => {
           if (evt.nativeEvent.touches.length !== 2) return;
+          emitZoomVis('start');
           const dist = getTouchDistance(evt.nativeEvent.touches);
           if (startDistRef.current <= 0) {
             startDistRef.current = dist;
@@ -59,9 +70,15 @@ export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) 
           }
         },
         onPanResponderRelease: () => {
+          if (startDistRef.current > 0) {
+            emitZoomVis('end');
+          }
           startDistRef.current = 0;
         },
         onPanResponderTerminate: () => {
+          if (startDistRef.current > 0) {
+            emitZoomVis('end');
+          }
           startDistRef.current = 0;
         },
       }),
@@ -79,10 +96,48 @@ export const ZoomControlsOverlay: React.FC = () => {
   const uiTextScale = useAppStore((s) => s.uiTextScale);
   const setUiTextScale = useAppStore((s) => s.setUiTextScale);
   const insets = useSafeAreaInsets();
+  const [visible, setVisible] = useState(false);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const clearHideTimer = () => {
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+
+    const scheduleAutoHide = () => {
+      clearHideTimer();
+      hideTimerRef.current = setTimeout(() => {
+        setVisible(false);
+        hideTimerRef.current = null;
+      }, 3500);
+    };
+
+    const handler = (evt: ZoomVisEvent) => {
+      if (evt === 'start') {
+        clearHideTimer();
+        setVisible(true);
+      } else if (evt === 'end' || evt === 'bump') {
+        setVisible(true);
+        scheduleAutoHide();
+      } else if (evt === 'hide') {
+        clearHideTimer();
+        setVisible(false);
+      }
+    };
+
+    zoomVisListeners.add(handler);
+    return () => {
+      zoomVisListeners.delete(handler);
+      clearHideTimer();
+    };
+  }, []);
+
+  if (!visible) return null;
 
   const scale = uiTextScale || 1;
-  const isZoomed = Math.abs(scale - 1) > 0.01;
-  if (!isZoomed) return null;
 
   return (
     <View
@@ -115,13 +170,19 @@ export const ZoomControlsOverlay: React.FC = () => {
           }}
         >
           <TouchableOpacity
-            onPress={() => setUiTextScale(scale - 0.1)}
+            onPress={() => {
+              setUiTextScale(scale - 0.1);
+              emitZoomVis('bump');
+            }}
             hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
           >
             <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '900' }}>A-</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            onPress={() => setUiTextScale(1)}
+            onPress={() => {
+              setUiTextScale(1);
+              emitZoomVis('hide');
+            }}
             hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
           >
             <Text style={{ color: '#5EEAD4', fontSize: 11, fontWeight: '800' }}>
@@ -129,7 +190,10 @@ export const ZoomControlsOverlay: React.FC = () => {
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
-            onPress={() => setUiTextScale(scale + 0.1)}
+            onPress={() => {
+              setUiTextScale(scale + 0.1);
+              emitZoomVis('bump');
+            }}
             hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
           >
             <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '900' }}>A+</Text>

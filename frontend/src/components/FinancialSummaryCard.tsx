@@ -8,6 +8,14 @@ import { View, Text, StyleSheet, TouchableOpacity, Platform } from 'react-native
 import { THEME } from '../constants/theme';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
+import { TruckBatch } from '../types';
+import {
+  computeTruckNccGroups,
+  deduplicateTruckDailyExpenses,
+  getNairobiDateKey,
+  isNccExpense,
+  normalizeTruckPlate,
+} from '../utils/truckNcc';
 
 interface FinancialSummaryCardProps {
   selectedBatchId?: string;
@@ -22,6 +30,8 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
   onOpenLaborModal
 }) => {
   const { 
+    currentBatch,
+    historicalBatches,
     sales, 
     expenses, 
     casualLaborers, 
@@ -29,6 +39,8 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
     isDarkMode 
   } = useAppStore(
     useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
       sales: s.sales,
       expenses: s.expenses,
       casualLaborers: s.casualLaborers,
@@ -37,19 +49,58 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
     }))
   );
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const allKnownBatches: TruckBatch[] = [];
+  const seenIds = new Set<string>();
+  for (const b of [currentBatch, ...historicalBatches]) {
+    if (b?.id && !seenIds.has(b.id)) {
+      seenIds.add(b.id);
+      allKnownBatches.push(b);
+    }
+  }
+  const activeBatches = allKnownBatches.filter((b) => b.status === 'ACTIVE');
+  const fallbackBatches = activeBatches.length > 0 ? activeBatches : allKnownBatches;
+
+  const isAllBatches = !selectedBatchId || selectedBatchId === 'ALL';
+  const scopedBatches = isAllBatches
+    ? fallbackBatches
+    : allKnownBatches.filter((b) => b.id === selectedBatchId);
+  const scopedBatchIds = new Set(scopedBatches.map((b) => b.id));
+  const hasBatchScope = scopedBatchIds.size > 0;
+
+  const todayStr = getNairobiDateKey();
   const todaySales = sales.filter(
-    s => s.timestamp.startsWith(todayStr) && (!selectedBatchId || s.batchId === selectedBatchId)
+    (s) =>
+      getNairobiDateKey(s.timestamp) === todayStr &&
+      (!hasBatchScope || scopedBatchIds.has(s.batchId))
   );
-  const todayExpenses = expenses.filter(
-    e => e.date === todayStr && (!selectedBatchId || e.batchId === selectedBatchId)
+  const rawTodayExpenses = expenses.filter(
+    (e) =>
+      getNairobiDateKey(e.date) === todayStr &&
+      (!hasBatchScope || scopedBatchIds.has(e.batchId))
   );
+  const todayExpenses = deduplicateTruckDailyExpenses(rawTodayExpenses, scopedBatches);
   const todayLabor = casualLaborers.filter(
-    l => l.date === todayStr && (!selectedBatchId || l.batchId === selectedBatchId)
+    (l) =>
+      getNairobiDateKey(l.date) === todayStr &&
+      (!hasBatchScope || scopedBatchIds.has(l.batchId))
   );
   const todayRepayments = creditRepayments.filter(
-    r => r.timestamp.startsWith(todayStr) && (!selectedBatchId || r.batchId === selectedBatchId)
+    (r) =>
+      getNairobiDateKey(r.timestamp || r.dateIssued) === todayStr &&
+      (!hasBatchScope || scopedBatchIds.has(r.batchId))
   );
+
+  const plateByBatchId = new Map(
+    scopedBatches.map((b) => [b.id, normalizeTruckPlate(b.truckPlate)])
+  );
+  const platesWithTodayNccExpense = new Set(
+    todayExpenses
+      .filter((e) => isNccExpense(e))
+      .map((e) => plateByBatchId.get(e.batchId) ?? normalizeTruckPlate(undefined))
+  );
+  const liveUnrecordedPaidNcc = computeTruckNccGroups(scopedBatches, expenses, todayStr)
+    .filter((g) => g.isPaid && !platesWithTodayNccExpense.has(g.plateKey))
+    .reduce((sum, g) => sum + g.amount, 0);
 
   // Cash calculations
   const cashSales = todaySales
@@ -60,9 +111,10 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
     .filter(r => r.paymentMethod === 'CASH')
     .reduce((sum, r) => sum + r.amountPaid, 0);
 
-  const cashExpenses = todayExpenses
-    .filter(e => e.paidVia === 'CASH')
-    .reduce((sum, e) => sum + e.amount, 0);
+  const cashExpenses =
+    todayExpenses
+      .filter(e => Boolean(e.isPaid) && e.paidVia === 'CASH')
+      .reduce((sum, e) => sum + e.amount, 0) + liveUnrecordedPaidNcc;
 
   const cashLabor = todayLabor
     .filter(l => l.isPaid && l.paidVia === 'CASH')
@@ -80,7 +132,7 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
     .reduce((sum, r) => sum + r.amountPaid, 0);
 
   const mpesaExpenses = todayExpenses
-    .filter(e => e.paidVia === 'MPESA')
+    .filter(e => Boolean(e.isPaid) && e.paidVia === 'MPESA')
     .reduce((sum, e) => sum + e.amount, 0);
 
   const mpesaLabor = todayLabor

@@ -24,7 +24,17 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
-import { BatchPurchaseCosts } from '../../types';
+import { BatchPurchaseCosts, DailyReconciliation, TruckBatch } from '../../types';
+import {
+  computeTruckNccGroups,
+  deduplicateTruckDailyExpenses,
+  getNairobiDateKey,
+  getShortBatchLabel,
+  isNccExpense,
+  isSanitationExpense,
+  isWatchmanExpense,
+  normalizeTruckPlate,
+} from '../../utils/truckNcc';
 
 interface MasterBatchLedgerReceiptProps {
   isDarkMode?: boolean;
@@ -67,10 +77,28 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
     }))
   );
 
+  const allKnownBatches: TruckBatch[] = [];
+  const seenBatchIds = new Set<string>();
+  for (const b of [storeCurrentBatch, ...historicalBatches]) {
+    if (b?.id && !seenBatchIds.has(b.id)) {
+      seenBatchIds.add(b.id);
+      allKnownBatches.push(b);
+    }
+  }
+  const activeBatches = allKnownBatches.filter((b) => b.status === 'ACTIVE');
+  const isAllBatches = selectedBatchId === 'ALL';
   const currentBatch =
-    (selectedBatchId
-      ? [storeCurrentBatch, ...historicalBatches].find((b) => b?.id === selectedBatchId)
+    (!isAllBatches && selectedBatchId
+      ? allKnownBatches.find((b) => b.id === selectedBatchId)
       : storeCurrentBatch) ?? storeCurrentBatch;
+
+  const targetBatches: TruckBatch[] = isAllBatches
+    ? (activeBatches.length > 0 ? activeBatches : allKnownBatches)
+    : currentBatch
+      ? [currentBatch]
+      : [];
+  const targetBatchIds = new Set(targetBatches.map((b) => b.id));
+  const primaryBatch = targetBatches[0] ?? currentBatch;
 
   const effectiveAdmin = masterName || (role === 'MERCHANT' ? currentUserName : '') || 'Master';
 
@@ -88,12 +116,12 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
 
   // Form state initialized from current batch costs (defaults to 0 until manually entered)
   const costs: BatchPurchaseCosts = {
-    pricePerKg: currentBatch?.purchaseCosts?.pricePerKg ?? 0,
-    avgNetWeightKg: currentBatch?.purchaseCosts?.avgNetWeightKg ?? 0,
-    packagingNetUnitCost: currentBatch?.purchaseCosts?.packagingNetUnitCost ?? 0,
-    transportFee: currentBatch?.purchaseCosts?.transportFee ?? 0,
-    brokerSourcingFee: currentBatch?.purchaseCosts?.brokerSourcingFee ?? 0,
-    farmLoadersSortersFee: currentBatch?.purchaseCosts?.farmLoadersSortersFee ?? 0,
+    pricePerKg: primaryBatch?.purchaseCosts?.pricePerKg ?? 0,
+    avgNetWeightKg: primaryBatch?.purchaseCosts?.avgNetWeightKg ?? 0,
+    packagingNetUnitCost: primaryBatch?.purchaseCosts?.packagingNetUnitCost ?? 0,
+    transportFee: primaryBatch?.purchaseCosts?.transportFee ?? 0,
+    brokerSourcingFee: primaryBatch?.purchaseCosts?.brokerSourcingFee ?? 0,
+    farmLoadersSortersFee: primaryBatch?.purchaseCosts?.farmLoadersSortersFee ?? 0,
   };
 
   const [pricePerKgInput, setPricePerKgInput] = useState(String(costs.pricePerKg));
@@ -103,7 +131,7 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
   const [brokerFeeInput, setBrokerFeeInput] = useState(String(costs.brokerSourcingFee));
   const [farmLoadersInput, setFarmLoadersInput] = useState(String(costs.farmLoadersSortersFee));
 
-  if (!currentBatch) {
+  if (targetBatches.length === 0 || !primaryBatch) {
     return (
       <Text style={[styles.emptyOneLinerText, isDarkMode && { color: '#CFE9EC' }]}>
         No active batch found
@@ -112,95 +140,131 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
   }
 
   // --- 1. QUANTITY & SOURCING CALCULATIONS ---
-  const totalNets = currentBatch.initialGrade1Nets + currentBatch.initialGrade2Nets;
+  const totalNets = targetBatches.reduce(
+    (sum, b) => sum + b.initialGrade1Nets + b.initialGrade2Nets,
+    0
+  );
+  const initialG1Nets = targetBatches.reduce((sum, b) => sum + b.initialGrade1Nets, 0);
+  const initialG2Nets = targetBatches.reduce((sum, b) => sum + b.initialGrade2Nets, 0);
   const avgWeight = costs.avgNetWeightKg || 0;
-  const totalKg = totalNets * avgWeight;
-  const produceCost = totalKg * (costs.pricePerKg || 0);
-  const packagingCost = totalNets * (costs.packagingNetUnitCost || 0);
-  const cessPaid = currentBatch.isNccCessPaid ? (currentBatch.nccCessPaid || 0) : 0;
-  const transportCost = costs.transportFee || 0;
-  const brokerCost = costs.brokerSourcingFee || 0;
-  const farmLaborCost = costs.farmLoadersSortersFee || 0;
+  const totalKg = targetBatches.reduce(
+    (sum, b) =>
+      sum + (b.initialGrade1Nets + b.initialGrade2Nets) * (b.purchaseCosts?.avgNetWeightKg ?? 0),
+    0
+  );
+  const produceCost = targetBatches.reduce(
+    (sum, b) =>
+      sum +
+      (b.initialGrade1Nets + b.initialGrade2Nets) *
+        (b.purchaseCosts?.avgNetWeightKg ?? 0) *
+        (b.purchaseCosts?.pricePerKg ?? 0),
+    0
+  );
+  const packagingCost = targetBatches.reduce(
+    (sum, b) =>
+      sum +
+      (b.initialGrade1Nets + b.initialGrade2Nets) * (b.purchaseCosts?.packagingNetUnitCost ?? 0),
+    0
+  );
+  // Deduplicate Day 1 NCC sourcing cess per truck plate so one truck is never charged twice
+  const day1CessByPlate = new Map<string, number>();
+  for (const b of targetBatches) {
+    const pk = normalizeTruckPlate(b.truckPlate);
+    const batchCess = b.isNccCessPaid ? (b.nccCessPaid || 0) : 0;
+    const prev = day1CessByPlate.get(pk) ?? 0;
+    if (batchCess > prev) day1CessByPlate.set(pk, batchCess);
+  }
+  const cessPaid = Array.from(day1CessByPlate.values()).reduce((sum, v) => sum + v, 0);
+  const transportCost = targetBatches.reduce(
+    (sum, b) => sum + (b.purchaseCosts?.transportFee ?? 0),
+    0
+  );
+  const brokerCost = targetBatches.reduce(
+    (sum, b) => sum + (b.purchaseCosts?.brokerSourcingFee ?? 0),
+    0
+  );
+  const farmLaborCost = targetBatches.reduce(
+    (sum, b) => sum + (b.purchaseCosts?.farmLoadersSortersFee ?? 0),
+    0
+  );
 
   const totalInboundSourcing =
     produceCost + packagingCost + cessPaid + transportCost + brokerCost + farmLaborCost;
 
   const batchReconciliations = [...reconciliations]
-    .filter((r) => r.batchId === currentBatch.id)
+    .filter((r) => targetBatchIds.has(r.batchId))
     .sort((a, b) => ((a.dayNumber ?? 0) - (b.dayNumber ?? 0)) || a.date.localeCompare(b.date));
 
   const dayDateSet = new Set<string>();
-  batchReconciliations.forEach((r) => dayDateSet.add(r.date.slice(0, 10)));
-  sales.filter((s) => s.batchId === currentBatch.id).forEach((s) => dayDateSet.add(s.timestamp.slice(0, 10)));
-  expenses.filter((e) => e.batchId === currentBatch.id).forEach((e) => dayDateSet.add(e.date.slice(0, 10)));
-  creditRepayments.filter((r) => r.batchId === currentBatch.id).forEach((r) => dayDateSet.add((r.timestamp || r.dateIssued).slice(0, 10)));
+  batchReconciliations.forEach((r) => dayDateSet.add(getNairobiDateKey(r.date)));
+  sales.filter((s) => targetBatchIds.has(s.batchId)).forEach((s) => dayDateSet.add(getNairobiDateKey(s.timestamp)));
+  expenses.filter((e) => targetBatchIds.has(e.batchId)).forEach((e) => dayDateSet.add(getNairobiDateKey(e.date)));
+  creditRepayments
+    .filter((r) => targetBatchIds.has(r.batchId))
+    .forEach((r) => dayDateSet.add(getNairobiDateKey(r.timestamp || r.dateIssued)));
 
   const sortedDayDates = Array.from(dayDateSet).sort();
   const availableDays = sortedDayDates.map((dateStr, idx) => {
-    const rec = batchReconciliations.find((r) => r.date.slice(0, 10) === dateStr);
+    const recs = batchReconciliations.filter((r) => getNairobiDateKey(r.date) === dateStr);
+    const rec = recs[0];
+    const maxDayNum = recs.length > 0 ? Math.max(...recs.map((r) => r.dayNumber ?? idx + 1)) : idx + 1;
     return {
       date: dateStr,
-      dayNumber: rec?.dayNumber ?? idx + 1,
+      dayNumber: maxDayNum,
       rec,
+      recs,
     };
   });
 
   // --- 2. MARKET OVERHEADS CALCULATIONS ---
-  // Only count expenses and labor explicitly logged and settled (isPaid === true) for this batch
-  const batchExpenses = expenses.filter(
+  // Only count expenses and labor explicitly logged and settled (isPaid === true), deduplicated per truck
+  const rawBatchExpenses = expenses.filter(
     (e) =>
-      e.batchId === currentBatch.id &&
+      targetBatchIds.has(e.batchId) &&
       e.isPaid === true &&
-      (selectedDayFilter === 'ALL' || e.date.slice(0, 10) === selectedDayFilter)
+      (selectedDayFilter === 'ALL' || getNairobiDateKey(e.date) === selectedDayFilter)
   );
+  const batchExpenses = deduplicateTruckDailyExpenses(rawBatchExpenses, targetBatches);
 
-  const isNccDailyExpense = (e: (typeof batchExpenses)[number]) => {
-    const desc = e.description.toLowerCase();
-    return (
-      e.category === 'DEMURRAGE' ||
-      (e.category as string) === 'NCC_CESS' ||
-      (e.category as string) === 'COUNTY_CESS' ||
-      (e.category as string) === 'NCC_DAILY' ||
-      desc.includes('ncc') ||
-      desc.includes('demurrage') ||
-      desc.includes('cess')
-    );
-  };
+  const todayKey = getNairobiDateKey();
+  const plateByBatchId = new Map(
+    targetBatches.map((b) => [b.id, normalizeTruckPlate(b.truckPlate)])
+  );
+  const platesWithTodayNccRow = new Set(
+    batchExpenses
+      .filter((e) => isNccExpense(e) && getNairobiDateKey(e.date) === todayKey)
+      .map((e) => plateByBatchId.get(e.batchId) ?? normalizeTruckPlate(undefined))
+  );
+  const extraLiveTodayTruckNcc =
+    selectedDayFilter === 'ALL' || selectedDayFilter === todayKey
+      ? computeTruckNccGroups(targetBatches, expenses, todayKey)
+          .filter((g) => g.isPaid && g.isFlatDailyRate && !platesWithTodayNccRow.has(g.plateKey))
+          .reduce((sum, g) => sum + g.amount, 0)
+      : 0;
 
-  const isWatchmanExpense = (e: (typeof batchExpenses)[number]) => {
-    const desc = e.description.toLowerCase();
-    return e.category === 'WATCHMAN' || desc.includes('watchman') || desc.includes('security');
-  };
-
-  const isSanitationExpense = (e: (typeof batchExpenses)[number]) => {
-    const desc = e.description.toLowerCase();
-    return (
-      e.category === 'CLEANER' ||
-      (e.category as string) === 'SWEEPING_AND_SANITATION' ||
-      desc.includes('clean') ||
-      desc.includes('sweep') ||
-      desc.includes('sanitation')
-    );
-  };
-
-  const demurrageCost = batchExpenses
-    .filter(isNccDailyExpense)
-    .reduce((sum, e) => sum + e.amount, 0);
+  const demurrageCost =
+    batchExpenses.filter(isNccExpense).reduce((sum, e) => sum + e.amount, 0) +
+    extraLiveTodayTruckNcc;
 
   const watchmanExpense = batchExpenses
-    .filter((e) => !isNccDailyExpense(e) && isWatchmanExpense(e))
+    .filter(isWatchmanExpense)
     .reduce((sum, e) => sum + e.amount, 0);
 
   const sanitationExpense = batchExpenses
-    .filter((e) => !isNccDailyExpense(e) && !isWatchmanExpense(e) && isSanitationExpense(e))
+    .filter(isSanitationExpense)
     .reduce((sum, e) => sum + e.amount, 0);
 
   const casualLaborExpense = casualLaborers
-    .filter((l) => l.batchId === currentBatch.id && l.isPaid)
+    .filter(
+      (l) =>
+        targetBatchIds.has(l.batchId) &&
+        l.isPaid &&
+        (selectedDayFilter === 'ALL' || getNairobiDateKey(l.date) === selectedDayFilter)
+    )
     .reduce((sum, l) => sum + l.agreedWage, 0);
 
   const otherExpenseItems = batchExpenses.filter(
-    (e) => !isNccDailyExpense(e) && !isWatchmanExpense(e) && !isSanitationExpense(e)
+    (e) => !isNccExpense(e) && !isWatchmanExpense(e) && !isSanitationExpense(e)
   );
   const otherExpenses = otherExpenseItems.reduce((sum, e) => sum + e.amount, 0);
 
@@ -212,11 +276,11 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
   const averageCostPerNet = totalNets > 0 ? totalOutflows / totalNets : 0;
 
   // --- 3. SALES INFLOWS CALCULATIONS ---
-  const allBatchSales = sales.filter((s) => s.batchId === currentBatch.id);
+  const allBatchSales = sales.filter((s) => targetBatchIds.has(s.batchId));
   const batchSales =
     selectedDayFilter === 'ALL'
       ? allBatchSales
-      : allBatchSales.filter((s) => s.timestamp.slice(0, 10) === selectedDayFilter);
+      : allBatchSales.filter((s) => getNairobiDateKey(s.timestamp) === selectedDayFilter);
 
   const g1Sales = batchSales.filter((s) => s.grade === 'GRADE_1');
   const g1SoldNets = g1Sales.reduce((sum, s) => sum + s.quantityNets, 0);
@@ -245,59 +309,108 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
   const repaidCreditTotal = creditRepayments
     .filter(
       (r) =>
-        r.batchId === currentBatch.id &&
-        (selectedDayFilter === 'ALL' || (r.timestamp || r.dateIssued).slice(0, 10) === selectedDayFilter)
+        targetBatchIds.has(r.batchId) &&
+        (selectedDayFilter === 'ALL' ||
+          getNairobiDateKey(r.timestamp || r.dateIssued) === selectedDayFilter)
     )
     .reduce((sum, r) => sum + r.amountPaid, 0);
 
   // Total cash & m-pesa realized into store
   const totalRealizedInflows = cashSalesTotal + mpesaSalesTotal + repaidCreditTotal;
 
-  // Opening & Closing stock (carries forward previous day's closing stock when filtered by day)
+  // Opening & Closing stock (aggregated per batch so carry-forward stays accurate)
   const selectedDayMeta =
     selectedDayFilter !== 'ALL'
       ? availableDays.find((d) => d.date === selectedDayFilter)
       : undefined;
-  const prevDayMeta =
-    selectedDayFilter !== 'ALL'
-      ? availableDays[availableDays.findIndex((d) => d.date === selectedDayFilter) - 1]
-      : undefined;
-  const priorSoldG1 =
-    selectedDayFilter !== 'ALL'
-      ? allBatchSales
-          .filter((s) => s.grade === 'GRADE_1' && s.timestamp.slice(0, 10) < selectedDayFilter)
-          .reduce((sum, s) => sum + s.quantityNets, 0)
-      : 0;
-  const priorSoldG2 =
-    selectedDayFilter !== 'ALL'
-      ? allBatchSales
-          .filter((s) => s.grade === 'GRADE_2' && s.timestamp.slice(0, 10) < selectedDayFilter)
-          .reduce((sum, s) => sum + s.quantityNets, 0)
-      : 0;
 
-  const openingG1 =
-    selectedDayFilter === 'ALL'
-      ? currentBatch.initialGrade1Nets
-      : (selectedDayMeta?.rec?.openingStockGrade1 ??
-          prevDayMeta?.rec?.physicalCountGrade1 ??
-          Math.max(0, currentBatch.initialGrade1Nets - priorSoldG1));
-  const openingG2 =
-    selectedDayFilter === 'ALL'
-      ? currentBatch.initialGrade2Nets
-      : (selectedDayMeta?.rec?.openingStockGrade2 ??
-          prevDayMeta?.rec?.physicalCountGrade2 ??
-          Math.max(0, currentBatch.initialGrade2Nets - priorSoldG2));
+  const perBatchStockTotals = targetBatches.reduce(
+    (acc, b) => {
+      const bAllSales = allBatchSales.filter((s) => s.batchId === b.id);
+      const bRecs = batchReconciliations.filter((r) => r.batchId === b.id);
+      const bSelectedRec: DailyReconciliation | undefined =
+        selectedDayFilter !== 'ALL'
+          ? bRecs.find((r) => getNairobiDateKey(r.date) === selectedDayFilter)
+          : undefined;
+      const bPriorRecs =
+        selectedDayFilter !== 'ALL'
+          ? bRecs.filter((r) => getNairobiDateKey(r.date) < selectedDayFilter)
+          : [];
+      const bPrevRec = bPriorRecs[bPriorRecs.length - 1];
 
-  // Remaining / Closing stock
-  const remainingG1 =
-    selectedDayMeta?.rec
-      ? selectedDayMeta.rec.physicalCountGrade1
-      : Math.max(0, openingG1 - g1SoldNets);
-  const remainingG2 =
-    selectedDayMeta?.rec
-      ? selectedDayMeta.rec.physicalCountGrade2
-      : Math.max(0, openingG2 - g2SoldNets);
+      const priorSoldG1 =
+        selectedDayFilter !== 'ALL'
+          ? bAllSales
+              .filter(
+                (s) =>
+                  s.grade === 'GRADE_1' && getNairobiDateKey(s.timestamp) < selectedDayFilter
+              )
+              .reduce((sum, s) => sum + s.quantityNets, 0)
+          : 0;
+      const priorSoldG2 =
+        selectedDayFilter !== 'ALL'
+          ? bAllSales
+              .filter(
+                (s) =>
+                  s.grade === 'GRADE_2' && getNairobiDateKey(s.timestamp) < selectedDayFilter
+              )
+              .reduce((sum, s) => sum + s.quantityNets, 0)
+          : 0;
+
+      const daySoldG1 =
+        selectedDayFilter === 'ALL'
+          ? bAllSales.filter((s) => s.grade === 'GRADE_1').reduce((s, x) => s + x.quantityNets, 0)
+          : bAllSales
+              .filter(
+                (s) =>
+                  s.grade === 'GRADE_1' && getNairobiDateKey(s.timestamp) === selectedDayFilter
+              )
+              .reduce((s, x) => s + x.quantityNets, 0);
+      const daySoldG2 =
+        selectedDayFilter === 'ALL'
+          ? bAllSales.filter((s) => s.grade === 'GRADE_2').reduce((s, x) => s + x.quantityNets, 0)
+          : bAllSales
+              .filter(
+                (s) =>
+                  s.grade === 'GRADE_2' && getNairobiDateKey(s.timestamp) === selectedDayFilter
+              )
+              .reduce((s, x) => s + x.quantityNets, 0);
+
+      const openG1 =
+        selectedDayFilter === 'ALL'
+          ? b.initialGrade1Nets
+          : (bSelectedRec?.openingStockGrade1 ??
+              bPrevRec?.physicalCountGrade1 ??
+              Math.max(0, b.initialGrade1Nets - priorSoldG1));
+      const openG2 =
+        selectedDayFilter === 'ALL'
+          ? b.initialGrade2Nets
+          : (bSelectedRec?.openingStockGrade2 ??
+              bPrevRec?.physicalCountGrade2 ??
+              Math.max(0, b.initialGrade2Nets - priorSoldG2));
+
+      const closeG1 = bSelectedRec ? bSelectedRec.physicalCountGrade1 : Math.max(0, openG1 - daySoldG1);
+      const closeG2 = bSelectedRec ? bSelectedRec.physicalCountGrade2 : Math.max(0, openG2 - daySoldG2);
+
+      acc.openingG1 += openG1;
+      acc.openingG2 += openG2;
+      acc.remainingG1 += closeG1;
+      acc.remainingG2 += closeG2;
+      return acc;
+    },
+    { openingG1: 0, openingG2: 0, remainingG1: 0, remainingG2: 0 }
+  );
+
+  const openingG1 = perBatchStockTotals.openingG1;
+  const openingG2 = perBatchStockTotals.openingG2;
+  const remainingG1 = perBatchStockTotals.remainingG1;
+  const remainingG2 = perBatchStockTotals.remainingG2;
   const totalRemainingNets = remainingG1 + remainingG2;
+
+  const uniqueTruckPlates = Array.from(
+    new Set(targetBatches.map((b) => (b.truckPlate || '').trim()).filter(Boolean))
+  ).join(', ');
+  const maxBatchDay = Math.max(1, ...targetBatches.map((b) => b.dayNumber || 1));
 
   // Projected remaining inventory revenue at baseline prices
   const projectedRemainingRevenue = remainingG1 * avgG1Price + remainingG2 * avgG2Price;
@@ -371,7 +484,9 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
             adjustsFontSizeToFit
             minimumFontScale={0.75}
           >
-            BATCH #{currentBatch.batchNumber} • TRUCK: {currentBatch.truckPlate} • DAY {currentBatch.dayNumber} OF 4
+            {isAllBatches && targetBatches.length > 1
+              ? `ALL ACTIVE BATCHES (${targetBatches.length}) • TRUCK: ${uniqueTruckPlates || 'N/A'} • DAY ${maxBatchDay} OF 4`
+              : `BATCH #${primaryBatch.batchNumber} • TRUCK: ${primaryBatch.truckPlate} • DAY ${primaryBatch.dayNumber} OF 4`}
           </Text>
 
           {availableDays.length > 0 && (
@@ -534,14 +649,16 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
                 </Text>
               </View>
               <View style={styles.accordionRightRow}>
-                <TouchableOpacity
-                  style={[styles.editCostsBtn, isDarkMode && { backgroundColor: '#1B4F55', borderColor: '#7AB5BC' }]}
-                  onPress={handleOpenEditCosts}
-                  activeOpacity={0.8}
-                >
-                  <Ionicons name="create-outline" size={12} color={isDarkMode ? '#7DD3FC' : '#0891B2'} />
-                  <Text style={[styles.editCostsBtnText, isDarkMode && { color: '#7DD3FC' }]}>Edit</Text>
-                </TouchableOpacity>
+                {(!isAllBatches || targetBatches.length <= 1) && (
+                  <TouchableOpacity
+                    style={[styles.editCostsBtn, isDarkMode && { backgroundColor: '#1B4F55', borderColor: '#7AB5BC' }]}
+                    onPress={handleOpenEditCosts}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="create-outline" size={12} color={isDarkMode ? '#7DD3FC' : '#0891B2'} />
+                    <Text style={[styles.editCostsBtnText, isDarkMode && { color: '#7DD3FC' }]}>Edit</Text>
+                  </TouchableOpacity>
+                )}
                 <View style={[styles.togglePill, isDarkMode && { backgroundColor: '#1B4F55', borderColor: '#7AB5BC', borderWidth: 1 }]}>
                   <Text style={[styles.togglePillText, isDarkMode && { color: '#E0F2FE' }]}>
                     {showSourcingDetails ? 'Hide ▴' : 'Show Details ▾'}
@@ -780,7 +897,7 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
                 <View style={styles.lineItem}>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.itemLabel, { fontFamily: monospaceFont }, isDarkMode && { color: '#F0FDFA' }]}>
-                      Grade 1 Nets Sold ({g1SoldNets} of {currentBatch.initialGrade1Nets} nets)
+                      Grade 1 Nets Sold ({g1SoldNets} of {initialG1Nets} nets)
                     </Text>
                     <Text style={[styles.subItemNote, isDarkMode && { color: '#CFE9EC' }]}>Avg wholesale realized: Ksh {avgG1Price.toFixed(0)}/net</Text>
                   </View>
@@ -792,7 +909,7 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
                 <View style={styles.lineItem}>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.itemLabel, { fontFamily: monospaceFont }, isDarkMode && { color: '#F0FDFA' }]}>
-                      Grade 2 Nets Sold ({g2SoldNets} of {currentBatch.initialGrade2Nets} nets)
+                      Grade 2 Nets Sold ({g2SoldNets} of {initialG2Nets} nets)
                     </Text>
                     <Text style={[styles.subItemNote, isDarkMode && { color: '#CFE9EC' }]}>Avg wholesale realized: Ksh {avgG2Price.toFixed(0)}/net</Text>
                   </View>
@@ -800,6 +917,29 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
                     +Ksh {g2Revenue.toLocaleString()}
                   </Text>
                 </View>
+
+                {isAllBatches && targetBatches.length > 1 && (
+                  <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: isDarkMode ? 'rgba(122, 181, 188, 0.25)' : '#E2E8F0' }}>
+                    <Text style={[styles.subItemNote, { fontWeight: '800', marginBottom: 4 }, isDarkMode && { color: '#5EEAD4' }]}>
+                      SALES BY BATCH
+                    </Text>
+                    {targetBatches.map((b) => {
+                      const bSales = batchSales.filter((s) => s.batchId === b.id);
+                      const bNets = bSales.reduce((s, x) => s + x.quantityNets, 0);
+                      const bAmt = bSales.reduce((s, x) => s + x.totalAmount, 0);
+                      return (
+                        <View key={b.id} style={[styles.lineItem, { paddingVertical: 3 }]}>
+                          <Text style={[styles.subItemNote, { fontWeight: '700' }, isDarkMode && { color: '#F0FDFA' }]}>
+                            • {getShortBatchLabel(b)} ({bNets} nets)
+                          </Text>
+                          <Text style={[styles.subItemNote, { fontFamily: monospaceFont, fontWeight: '800' }, isDarkMode && { color: '#6EE7B7' }]}>
+                            +Ksh {bAmt.toLocaleString()}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
 
                 {batchSales.length > 0 && (
                   <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: isDarkMode ? 'rgba(122, 181, 188, 0.25)' : '#E2E8F0' }}>
@@ -1086,36 +1226,94 @@ export const BatchDispatchReportCard: React.FC<{
     }))
   );
 
+  const allKnownBatches: TruckBatch[] = [];
+  const seenIds = new Set<string>();
+  for (const b of [storeCurrentBatch, ...historicalBatches]) {
+    if (b?.id && !seenIds.has(b.id)) {
+      seenIds.add(b.id);
+      allKnownBatches.push(b);
+    }
+  }
+  const activeBatches = allKnownBatches.filter((b) => b.status === 'ACTIVE');
+  const isAllBatches = selectedBatchId === 'ALL';
   const currentBatch =
-    (selectedBatchId
-      ? [storeCurrentBatch, ...historicalBatches].find((b) => b?.id === selectedBatchId)
+    (!isAllBatches && selectedBatchId
+      ? allKnownBatches.find((b) => b.id === selectedBatchId)
       : storeCurrentBatch) ?? storeCurrentBatch;
 
-  if (!currentBatch) return null;
+  const targetBatches: TruckBatch[] = isAllBatches
+    ? (activeBatches.length > 0 ? activeBatches : allKnownBatches)
+    : currentBatch
+      ? [currentBatch]
+      : [];
+  const targetBatchIds = new Set(targetBatches.map((b) => b.id));
+  const primaryBatch = targetBatches[0] ?? currentBatch;
 
-  const totalNets = currentBatch.initialGrade1Nets + currentBatch.initialGrade2Nets;
-  const costs = currentBatch.purchaseCosts;
-  const avgWeight = costs?.avgNetWeightKg ?? 0;
-  const produceCost = totalNets * avgWeight * (costs?.pricePerKg ?? 0);
-  const packagingCost = totalNets * (costs?.packagingNetUnitCost ?? 0);
-  const cessPaid = currentBatch.isNccCessPaid ? currentBatch.nccCessPaid || 0 : 0;
+  if (targetBatches.length === 0 || !primaryBatch) return null;
+
+  const totalNets = targetBatches.reduce(
+    (sum, b) => sum + b.initialGrade1Nets + b.initialGrade2Nets,
+    0
+  );
+  const produceCost = targetBatches.reduce(
+    (sum, b) =>
+      sum +
+      (b.initialGrade1Nets + b.initialGrade2Nets) *
+        (b.purchaseCosts?.avgNetWeightKg ?? 0) *
+        (b.purchaseCosts?.pricePerKg ?? 0),
+    0
+  );
+  const packagingCost = targetBatches.reduce(
+    (sum, b) =>
+      sum +
+      (b.initialGrade1Nets + b.initialGrade2Nets) * (b.purchaseCosts?.packagingNetUnitCost ?? 0),
+    0
+  );
+  const day1CessByPlate = new Map<string, number>();
+  for (const b of targetBatches) {
+    const pk = normalizeTruckPlate(b.truckPlate);
+    const val = b.isNccCessPaid ? (b.nccCessPaid || 0) : 0;
+    if (val > (day1CessByPlate.get(pk) ?? 0)) day1CessByPlate.set(pk, val);
+  }
+  const cessPaid = Array.from(day1CessByPlate.values()).reduce((sum, v) => sum + v, 0);
   const totalInboundSourcing =
     produceCost +
     packagingCost +
     cessPaid +
-    (costs?.transportFee ?? 0) +
-    (costs?.brokerSourcingFee ?? 0) +
-    (costs?.farmLoadersSortersFee ?? 0);
+    targetBatches.reduce(
+      (sum, b) =>
+        sum +
+        (b.purchaseCosts?.transportFee ?? 0) +
+        (b.purchaseCosts?.brokerSourcingFee ?? 0) +
+        (b.purchaseCosts?.farmLoadersSortersFee ?? 0),
+      0
+    );
 
-  const settledExpenses = expenses
-    .filter((e) => e.batchId === currentBatch.id && e.isPaid === true)
-    .reduce((sum, e) => sum + e.amount, 0);
+  const dedupExpenses = deduplicateTruckDailyExpenses(
+    expenses.filter((e) => targetBatchIds.has(e.batchId) && e.isPaid === true),
+    targetBatches
+  );
+  const todayKey = getNairobiDateKey();
+  const plateByBatchId = new Map(
+    targetBatches.map((b) => [b.id, normalizeTruckPlate(b.truckPlate)])
+  );
+  const platesWithTodayNcc = new Set(
+    dedupExpenses
+      .filter((e) => isNccExpense(e) && getNairobiDateKey(e.date) === todayKey)
+      .map((e) => plateByBatchId.get(e.batchId) ?? normalizeTruckPlate(undefined))
+  );
+  const liveTodayTruckNcc = computeTruckNccGroups(targetBatches, expenses, todayKey)
+    .filter((g) => g.isPaid && g.isFlatDailyRate && !platesWithTodayNcc.has(g.plateKey))
+    .reduce((sum, g) => sum + g.amount, 0);
+
+  const settledExpenses =
+    dedupExpenses.reduce((sum, e) => sum + e.amount, 0) + liveTodayTruckNcc;
   const settledLabor = casualLaborers
-    .filter((l) => l.batchId === currentBatch.id && l.isPaid)
+    .filter((l) => targetBatchIds.has(l.batchId) && l.isPaid)
     .reduce((sum, l) => sum + l.agreedWage, 0);
   const totalOutflows = totalInboundSourcing + settledExpenses + settledLabor;
 
-  const batchSales = sales.filter((s) => s.batchId === currentBatch.id);
+  const batchSales = sales.filter((s) => targetBatchIds.has(s.batchId));
   const totalSoldNets = batchSales.reduce((sum, s) => sum + s.quantityNets, 0);
   const totalRemainingNets = Math.max(0, totalNets - totalSoldNets);
   const cashSalesTotal = batchSales
@@ -1125,18 +1323,26 @@ export const BatchDispatchReportCard: React.FC<{
     .filter((s) => s.paymentMethod === 'MPESA')
     .reduce((sum, s) => sum + s.totalAmount, 0);
   const repaidCreditTotal = creditRepayments
-    .filter((r) => r.batchId === currentBatch.id)
+    .filter((r) => targetBatchIds.has(r.batchId))
     .reduce((sum, r) => sum + r.amountPaid, 0);
   const totalRealizedInflows = cashSalesTotal + mpesaSalesTotal + repaidCreditTotal;
   const currentNetPosition = totalRealizedInflows - totalOutflows;
 
+  const platesSummary = Array.from(
+    new Set(targetBatches.map((b) => (b.truckPlate || '').trim()).filter(Boolean))
+  ).join(', ');
+  const reportTitle = isAllBatches
+    ? `ALL ACTIVE BATCHES (${targetBatches.length})`
+    : primaryBatch.batchNumber;
+  const reportPlate = platesSummary || primaryBatch.truckPlate;
+
   const dispatchMessage = async (channel: 'EMAIL' | 'SMS') => {
     if (channel === 'EMAIL') {
       const subject = encodeURIComponent(
-        `Batch Reconciliation - ${currentBatch.batchNumber} (${currentBatch.truckPlate})`
+        `Batch Reconciliation - ${reportTitle} (${reportPlate})`
       );
       const bodyText =
-        `Batch: ${currentBatch.batchNumber} (${currentBatch.truckPlate})\n` +
+        `Scope: ${reportTitle} (${reportPlate})\n` +
         `Sold: ${totalSoldNets}/${totalNets} nets (${totalRemainingNets} left)\n` +
         `Sales: Ksh ${totalRealizedInflows.toLocaleString()}\n` +
         `Expenses: Ksh ${totalOutflows.toLocaleString()}\n` +
@@ -1156,7 +1362,7 @@ export const BatchDispatchReportCard: React.FC<{
     }
 
     const smsBody =
-      `RECONCILIATION ${currentBatch.batchNumber} (${currentBatch.truckPlate}): ` +
+      `RECONCILIATION ${reportTitle} (${reportPlate}): ` +
       `Sold ${totalSoldNets}/${totalNets} nets (${totalRemainingNets} left). ` +
       `In: Ksh ${totalRealizedInflows.toLocaleString()}, ` +
       `Out: Ksh ${totalOutflows.toLocaleString()}, ` +

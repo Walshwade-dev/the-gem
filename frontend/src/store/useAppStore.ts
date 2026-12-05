@@ -22,6 +22,7 @@ import {
 import { apiFetch, ApiError } from '../services/api';
 import { getOrCreateDeviceFingerprint, sellerTokenStorage } from '../services/authStorage';
 import { BackendSyncPayload, mapSyncPayloadToStore } from '../services/syncMapper';
+import { normalizeTruckPlate } from '../utils/truckNcc';
 
 export interface AppState {
   // Session & RBAC
@@ -247,7 +248,7 @@ export interface AppState {
   updateSellerNationalId: (sellerId: string, nationalId: string) => Promise<void>;
 
   // Expenses & Deductions
-  toggleNccCessPayment: () => Promise<void>;
+  toggleNccCessPayment: (batchId?: string) => Promise<void>;
   toggleExpensePaid: (categoryOrId: string) => Promise<void>;
 
   // Sales
@@ -300,6 +301,7 @@ export interface AppState {
 
   // Reconciliation
   performCobReconciliation: (params: {
+    batchId?: string;
     physicalCountGrade1: number;
     physicalCountGrade2: number;
     actualCashInHand: number;
@@ -1156,25 +1158,34 @@ export const useAppStore = create<AppState>()(
         }
       },
 
-      toggleNccCessPayment: async () => {
-        const batch = get().currentBatch;
+      toggleNccCessPayment: async (batchId) => {
+        const state = get();
+        const resolvedId = typeof batchId === 'string' ? batchId : undefined;
+        const allBatches = [state.currentBatch, ...state.historicalBatches].filter(
+          (b): b is TruckBatch => Boolean(b)
+        );
+        const batch = (resolvedId ? allBatches.find((b) => b.id === resolvedId) : state.currentBatch) ?? state.currentBatch;
         if (!batch) return;
-        const prevPaid = Boolean(batch.isNccCessPaid);
+
+        const prevCurrent = state.currentBatch;
+        const prevHistorical = state.historicalBatches;
+        const nextPaid = !Boolean(batch.isNccCessPaid);
+        const plateKey = normalizeTruckPlate(batch.truckPlate);
+        const shouldToggleBatch = (b: TruckBatch) =>
+          b.id === batch.id || (b.status === 'ACTIVE' && normalizeTruckPlate(b.truckPlate) === plateKey);
+
         set((s) => ({
-          currentBatch:
-            s.currentBatch?.id === batch.id
-              ? { ...s.currentBatch, isNccCessPaid: !prevPaid }
-              : s.currentBatch,
+          currentBatch: s.currentBatch && shouldToggleBatch(s.currentBatch)
+            ? { ...s.currentBatch, isNccCessPaid: nextPaid }
+            : s.currentBatch,
+          historicalBatches: s.historicalBatches.map((b) =>
+            shouldToggleBatch(b) ? { ...b, isNccCessPaid: nextPaid } : b
+          ),
         }));
         try {
           await apiFetch(`/batches/${batch.id}/ncc-paid`, { method: 'POST', body: {} });
         } catch (err) {
-          set((s) => ({
-            currentBatch:
-              s.currentBatch?.id === batch.id
-                ? { ...s.currentBatch, isNccCessPaid: prevPaid }
-                : s.currentBatch,
-          }));
+          set({ currentBatch: prevCurrent, historicalBatches: prevHistorical });
           throw err;
         }
       },
@@ -1406,7 +1417,12 @@ export const useAppStore = create<AppState>()(
 
       performCobReconciliation: async (params) => {
         const state = get();
-        const batch = state.currentBatch;
+        const allBatches = [state.currentBatch, ...state.historicalBatches].filter(
+          (b): b is TruckBatch => Boolean(b)
+        );
+        const batch =
+          (params.batchId ? allBatches.find((b) => b.id === params.batchId) : state.currentBatch) ??
+          state.currentBatch;
         if (!batch) return null;
         const pkgGrams = (batch.packagingKg ?? 20) * 1000;
         const myAssignment =
@@ -1425,7 +1441,7 @@ export const useAppStore = create<AppState>()(
           },
         });
         await get().syncFromServer();
-        return get().reconciliations[0] ?? null;
+        return get().reconciliations.find((r) => r.batchId === batch.id) ?? get().reconciliations[0] ?? null;
       },
 
       approveDailyReconciliation: async (reconciliationId) => {

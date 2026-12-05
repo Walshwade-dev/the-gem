@@ -659,18 +659,35 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
 
   app.post('/batches/:id/ncc-paid', { preHandler: [authenticate, requireMaster] }, async (request, reply) => {
     const { id } = request.params as { id: string };
+    const auth = request.auth!;
     const [batch] = await db
       .select()
       .from(truckBatches)
-      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, request.auth!.masterId)))
+      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, auth.masterId)))
       .limit(1);
     if (!batch) return reply.code(404).send({ error: 'BATCH_NOT_FOUND' });
 
     const nextPaid = !batch.isNccCessPaid;
+    const paidAt = nextPaid ? new Date() : null;
+    const normalizedPlate = (batch.truckPlate || '').replace(/\s+/g, '').toUpperCase();
+
+    if (normalizedPlate) {
+      await db
+        .update(truckBatches)
+        .set({ isNccCessPaid: nextPaid, nccCessPaidAt: paidAt })
+        .where(
+          and(
+            eq(truckBatches.masterId, auth.masterId),
+            eq(truckBatches.status, 'ACTIVE'),
+            sql`UPPER(REPLACE(${truckBatches.truckPlate}, ' ', '')) = ${normalizedPlate}`
+          )
+        );
+    }
+
     const [updated] = await db
       .update(truckBatches)
-      .set({ isNccCessPaid: nextPaid, nccCessPaidAt: nextPaid ? new Date() : null })
-      .where(eq(truckBatches.id, id))
+      .set({ isNccCessPaid: nextPaid, nccCessPaidAt: paidAt })
+      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, auth.masterId)))
       .returning();
     return reply.send({ batch: updated });
   });

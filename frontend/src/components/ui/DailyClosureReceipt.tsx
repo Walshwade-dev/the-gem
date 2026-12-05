@@ -23,9 +23,18 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
-import { DailyReconciliation } from '../../types';
+import { DailyReconciliation, TruckBatch } from '../../types';
 import { buildDayClosureReceiptSms } from '../../utils/smsTemplates';
 import { normalizeKenyaE164, sendDirectSimSms } from '../../hooks/useSimSmsGateway';
+import {
+  computeTruckNccGroups,
+  deduplicateTruckDailyExpenses,
+  getNairobiDateKey,
+  getShortBatchLabel,
+  isNccExpense,
+  isSanitationExpense,
+  isWatchmanExpense,
+} from '../../utils/truckNcc';
 
 interface DailyClosureReceiptProps {
   reconciliation?: DailyReconciliation;
@@ -43,6 +52,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
     masterName,
     role,
     currentBatch,
+    historicalBatches,
     sales,
     expenses,
     casualLaborers,
@@ -64,6 +74,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
       masterName: s.masterName,
       role: s.role,
       currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
       sales: s.sales,
       expenses: s.expenses,
       casualLaborers: s.casualLaborers,
@@ -83,6 +94,21 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
   const effectiveMaster = masterName || (role === 'MERCHANT' ? currentUserName : '') || 'Master';
   const monospaceFont = Platform.OS === 'ios' ? 'Courier' : 'monospace';
 
+  const allKnownBatches = useMemo(() => {
+    const map = new Map<string, TruckBatch>();
+    for (const b of [currentBatch, ...historicalBatches]) {
+      if (b?.id && !map.has(b.id)) map.set(b.id, b);
+    }
+    return Array.from(map.values());
+  }, [currentBatch, historicalBatches]);
+
+  const activeBatches = useMemo(() => {
+    const active = allKnownBatches.filter((b) => b.status === 'ACTIVE');
+    return active.length > 0 ? active : allKnownBatches;
+  }, [allKnownBatches]);
+
+  // Scope selector: 'ALL' consolidates every active batch into one Main Daily Receipt
+  const [receiptScope, setReceiptScope] = useState<'ALL' | string>('ALL');
   // Toggle between Live Streaming Today's Receipt and Past Sealed Reconciliations
   const [selectedView, setSelectedView] = useState<'LIVE' | string>(
     reconciliation ? reconciliation.id : 'LIVE'
@@ -91,129 +117,235 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
   const [locallySealed, setLocallySealed] = useState(false);
   const [sendingClosureSms, setSendingClosureSms] = useState(false);
 
+  const scopedBatches = useMemo(() => {
+    if (receiptScope === 'ALL') return activeBatches;
+    const found = allKnownBatches.find((b) => b.id === receiptScope);
+    if (found) return [found];
+    return activeBatches;
+  }, [receiptScope, activeBatches, allKnownBatches]);
+
+  const scopedBatchIds = useMemo(
+    () => new Set(scopedBatches.map((b) => b.id)),
+    [scopedBatches]
+  );
+
+  const primaryScopedBatch = scopedBatches[0] ?? currentBatch ?? undefined;
+  const isAggregated = receiptScope === 'ALL' && scopedBatches.length > 1;
   const isViewingLive = selectedView === 'LIVE';
-  const liveDayNumber = currentBatch?.dayNumber || 1;
+  const todayDateKey = getNairobiDateKey();
+  const liveDayNumber = Math.max(1, ...scopedBatches.map((b) => b.dayNumber || 1));
 
-  // Only CLOSED days (strictly before today's live day) appear as history tabs.
-  // Today's day is always represented by "Today (Live)", and duplicates per day are collapsed.
-  const batchReconciliations = useMemo(() => {
-    const filtered = currentBatch
-      ? reconciliations.filter((r) => r.batchId === currentBatch.id)
-      : reconciliations;
-    const closedOnly = filtered.filter(
-      (r) => typeof r.dayNumber !== 'number' || r.dayNumber < liveDayNumber
-    );
-    const byDay = new Map<string, DailyReconciliation>();
-    for (const r of closedOnly) {
-      const key = typeof r.dayNumber === 'number' ? `d${r.dayNumber}` : `id${r.id}`;
-      const prev = byDay.get(key);
-      if (!prev || (r.cobTimestamp ?? '') > (prev.cobTimestamp ?? '')) byDay.set(key, r);
+  // Only CLOSED past days appear as history tabs; today's day is always represented by "Today (Live)".
+  const historyGroups = useMemo(() => {
+    const filtered = reconciliations.filter((r) => {
+      const dateKey = getNairobiDateKey(r.date);
+      if (dateKey >= todayDateKey) return false;
+      if (receiptScope === 'ALL') {
+        return scopedBatchIds.size === 0 || scopedBatchIds.has(r.batchId);
+      }
+      return r.batchId === receiptScope && (typeof r.dayNumber !== 'number' || r.dayNumber < liveDayNumber);
+    });
+
+    const byDate = new Map<string, DailyReconciliation[]>();
+    for (const r of filtered) {
+      const key = getNairobiDateKey(r.date);
+      const list = byDate.get(key) ?? [];
+      list.push(r);
+      byDate.set(key, list);
     }
-    return [...byDay.values()].sort(
-      (a, b) => ((a.dayNumber ?? 0) - (b.dayNumber ?? 0)) || a.date.localeCompare(b.date)
-    );
-  }, [reconciliations, currentBatch, liveDayNumber]);
 
-  const latestClosedRec = batchReconciliations.length > 0
-    ? batchReconciliations[batchReconciliations.length - 1]
+    return Array.from(byDate.entries())
+      .map(([dateKey, recs]) => {
+        // Deduplicate by batchId keeping latest cobTimestamp
+        const latestPerBatch = new Map<string, DailyReconciliation>();
+        for (const r of recs) {
+          const prev = latestPerBatch.get(r.batchId);
+          if (!prev || (r.cobTimestamp ?? '') > (prev.cobTimestamp ?? '')) {
+            latestPerBatch.set(r.batchId, r);
+          }
+        }
+        const uniqueRecs = Array.from(latestPerBatch.values());
+        const dayNum = Math.max(...uniqueRecs.map((r) => r.dayNumber || 1));
+        return {
+          key: receiptScope === 'ALL' ? dateKey : uniqueRecs[0].id,
+          date: dateKey,
+          dayNumber: dayNum,
+          recs: uniqueRecs,
+          representativeRec: uniqueRecs[0],
+        };
+      })
+      .sort((a, b) => a.dayNumber - b.dayNumber || a.date.localeCompare(b.date));
+  }, [reconciliations, receiptScope, scopedBatchIds, todayDateKey, liveDayNumber]);
+
+  const activeHistoryGroup = !isViewingLive
+    ? historyGroups.find((g) => g.key === selectedView || g.recs.some((r) => r.id === selectedView))
     : undefined;
 
   const activeRec: DailyReconciliation | undefined =
     !isViewingLive
-      ? batchReconciliations.find((r) => r.id === selectedView) || reconciliations.find((r) => r.id === selectedView) || reconciliation
+      ? activeHistoryGroup?.representativeRec ||
+        reconciliations.find((r) => r.id === selectedView) ||
+        reconciliation
       : undefined;
 
-  // Carry forward previous day's closing stock as today's opening stock when viewing live
+  const activeDateKey = isViewingLive
+    ? todayDateKey
+    : activeHistoryGroup?.date ?? (activeRec ? getNairobiDateKey(activeRec.date) : todayDateKey);
+
+  const liveScopedSales = useMemo(() => {
+    return sales.filter((s) => {
+      if (scopedBatchIds.size > 0 && !scopedBatchIds.has(s.batchId)) return false;
+      return getNairobiDateKey(s.timestamp) === todayDateKey;
+    });
+  }, [sales, scopedBatchIds, todayDateKey]);
+
+  const batchBreakdownRows = useMemo(() => {
+    return scopedBatches.map((b) => {
+      const bSales = liveScopedSales.filter((s) => s.batchId === b.id);
+      const bG1Sales = bSales.filter((s) => s.grade === 'GRADE_1');
+      const bG2Sales = bSales.filter((s) => s.grade === 'GRADE_2');
+      const soldG1 = bG1Sales.reduce((sum, s) => sum + s.quantityNets, 0);
+      const soldG2 = bG2Sales.reduce((sum, s) => sum + s.quantityNets, 0);
+      const salesG1 = bG1Sales.reduce((sum, s) => sum + s.totalAmount, 0);
+      const salesG2 = bG2Sales.reduce((sum, s) => sum + s.totalAmount, 0);
+      const closingG1 = b.remainingGrade1Nets ?? 0;
+      const closingG2 = b.remainingGrade2Nets ?? 0;
+      const openingG1 = closingG1 + soldG1;
+      const openingG2 = closingG2 + soldG2;
+
+      return {
+        batch: b,
+        label: getShortBatchLabel(b),
+        openingG1,
+        openingG2,
+        closingG1,
+        closingG2,
+        soldG1,
+        soldG2,
+        salesG1,
+        salesG2,
+        totalSales: salesG1 + salesG2,
+      };
+    });
+  }, [scopedBatches, liveScopedSales]);
+
   const openingG1 = isViewingLive
-    ? (latestClosedRec ? latestClosedRec.physicalCountGrade1 : (currentBatch?.initialGrade1Nets ?? 0))
-    : (activeRec?.openingStockGrade1 ?? 0);
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.openingG1, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce((sum, r) => sum + (r.openingStockGrade1 ?? 0), 0)
+      : (activeRec?.openingStockGrade1 ?? 0);
+
   const openingG2 = isViewingLive
-    ? (latestClosedRec ? latestClosedRec.physicalCountGrade2 : (currentBatch?.initialGrade2Nets ?? 0))
-    : (activeRec?.openingStockGrade2 ?? 0);
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.openingG2, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce((sum, r) => sum + (r.openingStockGrade2 ?? 0), 0)
+      : (activeRec?.openingStockGrade2 ?? 0);
 
   const closingG1 = isViewingLive
-    ? (currentBatch?.remainingGrade1Nets ?? 0)
-    : (activeRec?.physicalCountGrade1 ?? 0);
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.closingG1, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce((sum, r) => sum + (r.physicalCountGrade1 ?? 0), 0)
+      : (activeRec?.physicalCountGrade1 ?? 0);
+
   const closingG2 = isViewingLive
-    ? (currentBatch?.remainingGrade2Nets ?? 0)
-    : (activeRec?.physicalCountGrade2 ?? 0);
-
-  const liveBatchSales = useMemo(() => {
-    const base = currentBatch ? sales.filter((s) => s.batchId === currentBatch.id) : sales;
-    if (!latestClosedRec) return base;
-    return base.filter((s) => s.timestamp > latestClosedRec.cobTimestamp);
-  }, [sales, currentBatch, latestClosedRec]);
-
-  const soldG1Live = useMemo(() => {
-    return liveBatchSales
-      .filter((s) => s.grade === 'GRADE_1')
-      .reduce((sum, s) => sum + s.quantityNets, 0);
-  }, [liveBatchSales]);
-
-  const soldG2Live = useMemo(() => {
-    return liveBatchSales
-      .filter((s) => s.grade === 'GRADE_2')
-      .reduce((sum, s) => sum + s.quantityNets, 0);
-  }, [liveBatchSales]);
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.closingG2, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce((sum, r) => sum + (r.physicalCountGrade2 ?? 0), 0)
+      : (activeRec?.physicalCountGrade2 ?? 0);
 
   const soldG1 = isViewingLive
-    ? (soldG1Live > 0 ? soldG1Live : Math.max(0, openingG1 - closingG1))
-    : (activeRec?.soldGrade1Nets ?? Math.max(0, openingG1 - closingG1));
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.soldG1, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce(
+          (sum, r) => sum + (r.soldGrade1Nets ?? Math.max(0, (r.openingStockGrade1 ?? 0) - r.physicalCountGrade1)),
+          0
+        )
+      : (activeRec?.soldGrade1Nets ?? Math.max(0, openingG1 - closingG1));
 
   const soldG2 = isViewingLive
-    ? (soldG2Live > 0 ? soldG2Live : Math.max(0, openingG2 - closingG2))
-    : (activeRec?.soldGrade2Nets ?? Math.max(0, openingG2 - closingG2));
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.soldG2, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce(
+          (sum, r) => sum + (r.soldGrade2Nets ?? Math.max(0, (r.openingStockGrade2 ?? 0) - r.physicalCountGrade2)),
+          0
+        )
+      : (activeRec?.soldGrade2Nets ?? Math.max(0, openingG2 - closingG2));
 
-  // Target Selling Prices
-  const setPriceG1 = currentBatch?.pricePerBagGrade1 ?? activeRec?.expectedPriceGrade1 ?? 0;
-  const setPriceG2 = currentBatch?.pricePerBagGrade2 ?? activeRec?.expectedPriceGrade2 ?? 0;
+  // Target Selling Prices (for single batch display)
+  const setPriceG1 = primaryScopedBatch?.pricePerBagGrade1 ?? activeRec?.expectedPriceGrade1 ?? 0;
+  const setPriceG2 = primaryScopedBatch?.pricePerBagGrade2 ?? activeRec?.expectedPriceGrade2 ?? 0;
 
-  const salesG1Live = useMemo(() => {
-    const list = liveBatchSales.filter((s) => s.grade === 'GRADE_1');
-    return list.length > 0 ? list.reduce((sum, s) => sum + s.totalAmount, 0) : soldG1 * setPriceG1;
-  }, [liveBatchSales, soldG1, setPriceG1]);
+  const salesG1 = isViewingLive
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.salesG1, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce(
+          (sum, r) => sum + (r.expectedGrossRevenueGrade1 ?? (r.soldGrade1Nets ?? 0) * (r.expectedPriceGrade1 ?? setPriceG1)),
+          0
+        )
+      : (activeRec?.expectedGrossRevenueGrade1 ?? soldG1 * setPriceG1);
 
-  const salesG2Live = useMemo(() => {
-    const list = liveBatchSales.filter((s) => s.grade === 'GRADE_2');
-    return list.length > 0 ? list.reduce((sum, s) => sum + s.totalAmount, 0) : soldG2 * setPriceG2;
-  }, [liveBatchSales, soldG2, setPriceG2]);
+  const salesG2 = isViewingLive
+    ? batchBreakdownRows.reduce((sum, r) => sum + r.salesG2, 0)
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce(
+          (sum, r) => sum + (r.expectedGrossRevenueGrade2 ?? (r.soldGrade2Nets ?? 0) * (r.expectedPriceGrade2 ?? setPriceG2)),
+          0
+        )
+      : (activeRec?.expectedGrossRevenueGrade2 ?? soldG2 * setPriceG2);
 
-  const salesG1 = isViewingLive ? salesG1Live : (activeRec?.expectedGrossRevenueGrade1 ?? soldG1 * setPriceG1);
-  const salesG2 = isViewingLive ? salesG2Live : (activeRec?.expectedGrossRevenueGrade2 ?? soldG2 * setPriceG2);
   const grossSalesSum = salesG1 + salesG2;
 
-  // Credit items attributed to this session
+  const batchLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of allKnownBatches) {
+      map.set(b.id, getShortBatchLabel(b));
+    }
+    return map;
+  }, [allKnownBatches]);
+
+  // Credit items attributed strictly to the selected date & scoped batches
   const creditEntries = useMemo(() => {
+    const list: {
+      grade: 'Grade 1' | 'Grade 2';
+      buyerName: string;
+      nets: number;
+      unitPrice: number;
+      amount: number;
+      batchLabel?: string;
+    }[] = [];
+
     if (isViewingLive) {
-      // Gather live credit sales recorded today
-      const liveCredits = sales.filter((s) => s.paymentMethod === 'CREDIT');
-      if (liveCredits.length > 0) {
-        return liveCredits.map((s) => ({
-          grade: (s.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2') as 'Grade 1' | 'Grade 2',
+      const liveCredits = liveScopedSales.filter((s) => s.paymentMethod === 'CREDIT');
+      const seenSaleIds = new Set(liveCredits.map((s) => s.id));
+
+      for (const s of liveCredits) {
+        list.push({
+          grade: s.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2',
           buyerName: s.buyerName || 'Buyer on Credit',
           nets: s.quantityNets,
           unitPrice: s.negotiatedUnitPrice,
           amount: s.totalAmount,
-        }));
+          batchLabel: batchLabelById.get(s.batchId),
+        });
       }
-
-      // If customerCredits has entries
-      const list: {
-        grade: 'Grade 1' | 'Grade 2';
-        buyerName: string;
-        nets: number;
-        unitPrice: number;
-        amount: number;
-      }[] = [];
 
       customerCredits.forEach((cust) => {
         cust.records.forEach((rec) => {
+          if (scopedBatchIds.size > 0 && !scopedBatchIds.has(rec.batchId)) return;
+          if (seenSaleIds.has(rec.saleId)) return;
+          if (getNairobiDateKey(rec.dateIssued) !== todayDateKey) return;
           list.push({
             grade: rec.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2',
             buyerName: cust.customerName.replace(/ Supplies| Limited| Enterprise/g, ''),
             nets: rec.quantityNets,
-            unitPrice: rec.quantityNets > 0 ? Math.round(rec.totalOwed / rec.quantityNets) : (rec.grade === 'GRADE_1' ? setPriceG1 : setPriceG2),
+            unitPrice:
+              rec.quantityNets > 0
+                ? Math.round(rec.totalOwed / rec.quantityNets)
+                : rec.grade === 'GRADE_1'
+                  ? setPriceG1
+                  : setPriceG2,
             amount: rec.totalOwed,
+            batchLabel: batchLabelById.get(rec.batchId),
           });
         });
       });
@@ -221,80 +353,75 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
       return list;
     }
 
-    // Historical
-    const list: {
-      grade: 'Grade 1' | 'Grade 2';
-      buyerName: string;
-      nets: number;
-      unitPrice: number;
-      amount: number;
-    }[] = [];
-
     customerCredits.forEach((cust) => {
       cust.records.forEach((rec) => {
-        if (!activeRec || rec.batchId === activeRec.batchId || rec.dateIssued === activeRec.date) {
-          list.push({
-            grade: rec.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2',
-            buyerName: cust.customerName.replace(/ Supplies| Limited| Enterprise/g, ''),
-            nets: rec.quantityNets,
-            unitPrice: rec.quantityNets > 0 ? Math.round(rec.totalOwed / rec.quantityNets) : (rec.grade === 'GRADE_1' ? setPriceG1 : setPriceG2),
-            amount: rec.totalOwed,
-          });
-        }
+        if (scopedBatchIds.size > 0 && !scopedBatchIds.has(rec.batchId)) return;
+        if (getNairobiDateKey(rec.dateIssued) !== activeDateKey) return;
+        list.push({
+          grade: rec.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2',
+          buyerName: cust.customerName.replace(/ Supplies| Limited| Enterprise/g, ''),
+          nets: rec.quantityNets,
+          unitPrice:
+            rec.quantityNets > 0
+              ? Math.round(rec.totalOwed / rec.quantityNets)
+              : rec.grade === 'GRADE_1'
+                ? setPriceG1
+                : setPriceG2,
+          amount: rec.totalOwed,
+          batchLabel: batchLabelById.get(rec.batchId),
+        });
       });
     });
 
     return list;
-  }, [isViewingLive, sales, customerCredits, activeRec, setPriceG1, setPriceG2]);
+  }, [
+    isViewingLive,
+    liveScopedSales,
+    customerCredits,
+    scopedBatchIds,
+    todayDateKey,
+    activeDateKey,
+    setPriceG1,
+    setPriceG2,
+    batchLabelById,
+  ]);
 
   const totalCreditSum = creditEntries.reduce((sum, c) => sum + c.amount, 0);
   const salesAfterCredit = grossSalesSum - totalCreditSum;
 
-  // Live Expenses & Deductions Tracking (scoped to active/selected batch)
-  const targetBatchId = isViewingLive
-    ? currentBatch?.id
-    : (activeRec?.batchId ?? currentBatch?.id);
-  const scopedExpenses = useMemo(
-    () => (targetBatchId ? expenses.filter((e) => e.batchId === targetBatchId) : expenses),
-    [expenses, targetBatchId]
-  );
+  // Deduplicated daily expenses across all scoped batches (no double counting NCC, Watchman, or Sweepers per truck)
+  const scopedExpenses = useMemo(() => {
+    const dayFiltered = expenses.filter((e) => {
+      if (scopedBatchIds.size > 0 && !scopedBatchIds.has(e.batchId)) return false;
+      return getNairobiDateKey(e.date) === activeDateKey;
+    });
+    return deduplicateTruckDailyExpenses(dayFiltered, scopedBatches);
+  }, [expenses, scopedBatchIds, scopedBatches, activeDateKey]);
 
   const dailyLaborers = useMemo(() => {
-    const batchLaborers = targetBatchId
-      ? casualLaborers.filter((l) => l.batchId === targetBatchId)
-      : casualLaborers;
-    if (!isViewingLive && activeRec?.date && /^\d{4}-\d{2}-\d{2}$/.test(activeRec.date)) {
-      const sameDay = batchLaborers.filter((l) => l.date === activeRec.date);
-      return sameDay.length > 0 ? sameDay : batchLaborers;
-    }
-    if (isViewingLive && latestClosedRec?.date && /^\d{4}-\d{2}-\d{2}$/.test(latestClosedRec.date)) {
-      return batchLaborers.filter((l) => l.date > latestClosedRec.date);
-    }
-    return batchLaborers;
-  }, [casualLaborers, targetBatchId, isViewingLive, activeRec, latestClosedRec]);
+    return casualLaborers.filter((l) => {
+      if (scopedBatchIds.size > 0 && !scopedBatchIds.has(l.batchId)) return false;
+      return getNairobiDateKey(l.date) === activeDateKey;
+    });
+  }, [casualLaborers, scopedBatchIds, activeDateKey]);
 
-  const nccNets = currentBatch?.nccDeclaredNets ?? openingG1;
-  const nccCess = currentBatch?.nccCessPaid ?? (nccNets * 16);
-  const isNccPaid = currentBatch?.isNccCessPaid ?? false;
-
-  const watchmanExpense = scopedExpenses.find((e) => e.category === 'WATCHMAN');
-  const watchmanFee = watchmanExpense?.amount ?? 0;
-  const isWatchmanPaid = watchmanExpense?.isPaid ?? false;
-
-  const sweeperExpense = scopedExpenses.find(
-    (e) => e.category === 'CLEANER' || (e.category as string) === 'SWEEPING_AND_SANITATION'
+  const truckNccGroups = useMemo(
+    () => computeTruckNccGroups(scopedBatches, expenses, activeDateKey),
+    [scopedBatches, expenses, activeDateKey]
   );
-  const sweepersFee = sweeperExpense?.amount ?? 0;
-  const isSweepersPaid = sweeperExpense?.isPaid ?? false;
+
+  const watchmanExpenses = scopedExpenses.filter(isWatchmanExpense);
+  const watchmanFee = watchmanExpenses.reduce((sum, e) => sum + e.amount, 0);
+  const isWatchmanPaid = watchmanExpenses.length > 0 && watchmanExpenses.every((e) => Boolean(e.isPaid));
+  const primaryWatchmanExpense = watchmanExpenses[0];
+
+  const sweeperExpenses = scopedExpenses.filter(isSanitationExpense);
+  const sweepersFee = sweeperExpenses.reduce((sum, e) => sum + e.amount, 0);
+  const isSweepersPaid = sweeperExpenses.length > 0 && sweeperExpenses.every((e) => Boolean(e.isPaid));
+  const primarySweeperExpense = sweeperExpenses[0];
 
   const otherScopedExpenses = scopedExpenses.filter(
-    (e) =>
-      e.category !== 'WATCHMAN' &&
-      e.category !== 'CLEANER' &&
-      (e.category as string) !== 'SWEEPING_AND_SANITATION' &&
-      (e.category as string) !== 'NCC_CESS' &&
-      e.category !== 'DEMURRAGE' &&
-      (e.category as string) !== 'COUNTY_CESS'
+    (e) => !isNccExpense(e) && !isWatchmanExpense(e) && !isSanitationExpense(e)
   );
 
   const paidLaborCash = dailyLaborers
@@ -313,96 +440,143 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
     .reduce((sum, e) => sum + e.amount, 0);
   const otherPaidTotal = otherPaidCash + otherPaidMpesa;
 
+  const nccPaidTotal = truckNccGroups
+    .filter((g) => g.isPaid)
+    .reduce((sum, g) => sum + g.amount, 0);
+
+  const paidWatchmanCash = watchmanExpenses
+    .filter((e) => e.isPaid && e.paidVia !== 'MPESA')
+    .reduce((sum, e) => sum + e.amount, 0);
+  const paidWatchmanMpesa = watchmanExpenses
+    .filter((e) => e.isPaid && e.paidVia === 'MPESA')
+    .reduce((sum, e) => sum + e.amount, 0);
+
+  const paidSweeperCash = sweeperExpenses
+    .filter((e) => e.isPaid && e.paidVia !== 'MPESA')
+    .reduce((sum, e) => sum + e.amount, 0);
+  const paidSweeperMpesa = sweeperExpenses
+    .filter((e) => e.isPaid && e.paidVia === 'MPESA')
+    .reduce((sum, e) => sum + e.amount, 0);
+
   const cashExpensesSum =
-    (isNccPaid ? nccCess : 0) +
-    (isWatchmanPaid && watchmanExpense?.paidVia !== 'MPESA' ? watchmanFee : 0) +
-    (isSweepersPaid && sweeperExpense?.paidVia !== 'MPESA' ? sweepersFee : 0) +
+    nccPaidTotal +
+    paidWatchmanCash +
+    paidSweeperCash +
     otherPaidCash +
     paidLaborCash;
 
   const mpesaExpensesSum =
-    (isWatchmanPaid && watchmanExpense?.paidVia === 'MPESA' ? watchmanFee : 0) +
-    (isSweepersPaid && sweeperExpense?.paidVia === 'MPESA' ? sweepersFee : 0) +
+    paidWatchmanMpesa +
+    paidSweeperMpesa +
     otherPaidMpesa +
     paidLaborMpesa;
 
-  // Total deductions: Calculated based on approved/collected deductions
-  const totalExpensesSum =
-    (isNccPaid ? nccCess : 0) +
-    (isWatchmanPaid ? watchmanFee : 0) +
-    (isSweepersPaid ? sweepersFee : 0) +
-    otherPaidTotal +
-    paidLaborTotal;
+  const totalExpensesSum = cashExpensesSum + mpesaExpensesSum;
 
   // Balance After expenses
   const balanceAfterExpenses = salesAfterCredit - totalExpensesSum;
 
   // Remittance Breakdown (Cash drawer + M-Pesa till)
   const liveCashSales = useMemo(() => {
-    return liveBatchSales
+    return liveScopedSales
       .filter((s) => s.paymentMethod === 'CASH')
       .reduce((sum, s) => sum + s.totalAmount, 0);
-  }, [liveBatchSales]);
+  }, [liveScopedSales]);
 
   const liveMpesaSales = useMemo(() => {
-    return liveBatchSales
+    return liveScopedSales
       .filter((s) => s.paymentMethod === 'MPESA')
       .reduce((sum, s) => sum + s.totalAmount, 0);
-  }, [liveBatchSales]);
+  }, [liveScopedSales]);
 
   const cashDeposited = isViewingLive
     ? Math.max(0, liveCashSales - cashExpensesSum)
-    : (activeRec?.actualCashInHand ?? 0);
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce((sum, r) => sum + (r.actualCashInHand ?? 0), 0)
+      : (activeRec?.actualCashInHand ?? 0);
 
   const mpesaDirect = isViewingLive
     ? Math.max(0, liveMpesaSales - mpesaExpensesSum)
-    : (activeRec?.mpesaSalesToday ?? 0);
+    : activeHistoryGroup
+      ? activeHistoryGroup.recs.reduce((sum, r) => sum + (r.mpesaSalesToday ?? 0), 0)
+      : (activeRec?.mpesaSalesToday ?? 0);
 
   const totalRemitted = cashDeposited + mpesaDirect;
   const isBalanced = isViewingLive ? true : totalRemitted === balanceAfterExpenses;
   const isApproved = Boolean(
-    (!isViewingLive && activeRec?.masterApprovalStatus === 'APPROVED') || locallySealed
+    (!isViewingLive &&
+      (activeHistoryGroup
+        ? activeHistoryGroup.recs.every((r) => r.masterApprovalStatus === 'APPROVED')
+        : activeRec?.masterApprovalStatus === 'APPROVED')) ||
+      locallySealed
   );
 
   const todayDisplayDate = new Date().toLocaleDateString('en-GB', {
     day: '2-digit',
     month: '2-digit',
-    year: 'numeric'
+    year: 'numeric',
   });
 
   const currentDateText = isViewingLive
     ? todayDisplayDate
-    : (activeRec?.date || todayDisplayDate);
+    : activeHistoryGroup?.date || activeRec?.date || todayDisplayDate;
+
+  const truckPlatesSummary = useMemo(() => {
+    const plates = Array.from(
+      new Set(scopedBatches.map((b) => (b.truckPlate || '').trim()).filter(Boolean))
+    );
+    return plates.join(', ');
+  }, [scopedBatches]);
 
   const handleApprove = async () => {
     if (isSealing) return;
     setIsSealing(true);
     try {
-      if (activeRec) {
+      if (activeHistoryGroup) {
+        for (const rec of activeHistoryGroup.recs) {
+          if (rec.masterApprovalStatus !== 'APPROVED') {
+            await approveDailyReconciliation(rec.id);
+          }
+        }
+        Alert.alert(
+          '✅ Daily Closure Approved',
+          `Master sign-off confirmed! Cash of Ksh ${cashDeposited.toLocaleString()} and M-Pesa direct of Ksh ${mpesaDirect.toLocaleString()} (Total Ksh ${totalRemitted.toLocaleString()}) verified.`
+        );
+      } else if (activeRec) {
         await approveDailyReconciliation(activeRec.id);
         setSelectedView(activeRec.id);
         Alert.alert(
           '✅ Daily Closure Approved',
           `Master sign-off confirmed! Cash of Ksh ${cashDeposited.toLocaleString()} and M-Pesa direct of Ksh ${mpesaDirect.toLocaleString()} (Total Ksh ${totalRemitted.toLocaleString()}) verified.`
         );
-      } else if (currentBatch) {
-        const createdRec = await performCobReconciliation({
-          physicalCountGrade1: closingG1,
-          physicalCountGrade2: closingG2,
-          actualCashInHand: cashDeposited,
-          notes: 'Master Direct Seal & Approval',
-        });
-        if (createdRec) {
-          if (createdRec.masterApprovalStatus !== 'APPROVED') {
-            await approveDailyReconciliation(createdRec.id);
+      } else if (batchBreakdownRows.length > 0) {
+        let lastCreatedId: string | null = null;
+        for (let idx = 0; idx < batchBreakdownRows.length; idx++) {
+          const row = batchBreakdownRows[idx];
+          const createdRec = await performCobReconciliation({
+            batchId: row.batch.id,
+            physicalCountGrade1: row.closingG1,
+            physicalCountGrade2: row.closingG2,
+            actualCashInHand: idx === 0 ? cashDeposited : 0,
+            notes: isAggregated
+              ? 'Master Direct Seal & Approval (Consolidated Daily Receipt)'
+              : 'Master Direct Seal & Approval',
+          });
+          if (createdRec) {
+            lastCreatedId = createdRec.id;
+            if (createdRec.masterApprovalStatus !== 'APPROVED') {
+              await approveDailyReconciliation(createdRec.id);
+            }
           }
-          setSelectedView(createdRec.id);
+        }
+        if (lastCreatedId && !isAggregated) {
+          setSelectedView(lastCreatedId);
         } else {
           setLocallySealed(true);
         }
         Alert.alert(
           '✅ Daily Closure Sealed & Approved',
-          `Sealed receipt recorded for ${currentDateText}!\nCash In Hand: Ksh ${cashDeposited.toLocaleString()}\nM-Pesa Direct: Ksh ${mpesaDirect.toLocaleString()}\nTotal Remitted: Ksh ${totalRemitted.toLocaleString()}`
+          `Sealed ${isAggregated ? 'consolidated ' : ''}receipt recorded for ${currentDateText}!\nCash In Hand: Ksh ${cashDeposited.toLocaleString()}\nM-Pesa Direct: Ksh ${mpesaDirect.toLocaleString()}\nTotal Remitted: Ksh ${totalRemitted.toLocaleString()}`
         );
       } else {
         setLocallySealed(true);
@@ -420,27 +594,101 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
 
   return (
     <View style={styles.outerWrapper}>
-      {/* Historical Closure Selector (Today Live + Past Sealed Days) */}
-      {batchReconciliations.length > 0 && (
+      {/* Receipt Batch Scope Selector (All Batches consolidated by default) */}
+      {activeBatches.length > 1 && (
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.historySelectorRow}>
           <TouchableOpacity
-            style={[styles.historyTab, isViewingLive && styles.historyTabActive]}
+            style={[
+              styles.historyTab,
+              isDarkMode && styles.historyTabLive,
+              receiptScope === 'ALL' && styles.historyTabActive,
+            ]}
+            onPress={() => {
+              setReceiptScope('ALL');
+              setSelectedView('LIVE');
+            }}
+          >
+            <Text
+              style={[
+                styles.historyTabText,
+                isDarkMode && { color: '#CFE9EC' },
+                receiptScope === 'ALL' && styles.historyTabTextActive,
+              ]}
+            >
+              All Batches (Main)
+            </Text>
+          </TouchableOpacity>
+          {activeBatches.map((b) => {
+            const isSelected = receiptScope === b.id;
+            return (
+              <TouchableOpacity
+                key={b.id}
+                style={[
+                  styles.historyTab,
+                  isDarkMode && styles.historyTabLive,
+                  isSelected && styles.historyTabActive,
+                ]}
+                onPress={() => {
+                  setReceiptScope(b.id);
+                  setSelectedView('LIVE');
+                }}
+              >
+                <Text
+                  style={[
+                    styles.historyTabText,
+                    isDarkMode && { color: '#CFE9EC' },
+                    isSelected && styles.historyTabTextActive,
+                  ]}
+                >
+                  {getShortBatchLabel(b)} (Day {b.dayNumber || 1})
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      )}
+
+      {/* Historical Closure Selector (Today Live + Past Sealed Days) */}
+      {historyGroups.length > 0 && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.historySelectorRow}>
+          <TouchableOpacity
+            style={[
+              styles.historyTab,
+              isDarkMode && styles.historyTabLive,
+              isViewingLive && styles.historyTabActive,
+            ]}
             onPress={() => setSelectedView('LIVE')}
           >
-            <Text style={[styles.historyTabText, isViewingLive && styles.historyTabTextActive]}>
+            <Text
+              style={[
+                styles.historyTabText,
+                isDarkMode && { color: '#CFE9EC' },
+                isViewingLive && styles.historyTabTextActive,
+              ]}
+            >
               Today (Live)
             </Text>
           </TouchableOpacity>
-          {batchReconciliations.map((rec, idx) => {
-            const isSelected = !isViewingLive && rec.id === activeRec?.id;
+          {historyGroups.map((group, idx) => {
+            const isSelected = !isViewingLive && group.key === activeHistoryGroup?.key;
             return (
               <TouchableOpacity
-                key={rec.id}
-                style={[styles.historyTab, isSelected && styles.historyTabActive]}
-                onPress={() => setSelectedView(isSelected ? 'LIVE' : rec.id)}
+                key={group.key}
+                style={[
+                  styles.historyTab,
+                  isDarkMode && styles.historyTabLive,
+                  isSelected && styles.historyTabActive,
+                ]}
+                onPress={() => setSelectedView(isSelected ? 'LIVE' : group.key)}
               >
-                <Text style={[styles.historyTabText, isSelected && styles.historyTabTextActive]}>
-                  Day {rec.dayNumber || idx + 1} ({rec.date})
+                <Text
+                  style={[
+                    styles.historyTabText,
+                    isDarkMode && { color: '#CFE9EC' },
+                    isSelected && styles.historyTabTextActive,
+                  ]}
+                >
+                  Day {group.dayNumber || idx + 1} ({group.date})
                 </Text>
               </TouchableOpacity>
             );
@@ -461,8 +709,13 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
         <View style={styles.headerBlock}>
           <View style={styles.topActionRow}>
             <Text style={[styles.tagPillText, { fontSize: 12, fontWeight: '800', color: isDarkMode ? '#7DD3FC' : '#0891B2' }]}>
-              Day {isViewingLive ? (currentBatch?.dayNumber || 1) : (activeRec?.dayNumber || 1)}
+              Day {isViewingLive ? liveDayNumber : (activeHistoryGroup?.dayNumber || activeRec?.dayNumber || 1)}
             </Text>
+            {truckPlatesSummary ? (
+              <Text style={[styles.tagPillText, { fontSize: 11, fontWeight: '800', color: isDarkMode ? '#FDE68A' : '#0E7490' }]}>
+                {truckPlatesSummary}
+              </Text>
+            ) : null}
           </View>
 
           <Text style={[styles.storeHeading, { fontFamily: monospaceFont }, isDarkMode && { color: '#F0FDFA' }]}>
@@ -471,6 +724,11 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
           <Text style={[styles.marketSub, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
             WAKULIMA WHOLESALE ONION MARKET • NAIROBI
           </Text>
+          {isAggregated && (
+            <Text style={[styles.marketSub, { fontFamily: monospaceFont, fontWeight: '800', color: isDarkMode ? '#5EEAD4' : '#0891B2' }]}>
+              MAIN CONSOLIDATED RECEIPT • {scopedBatches.length} BATCHES
+            </Text>
+          )}
         </View>
 
         <Text style={[styles.dashedLine, { fontFamily: monospaceFont }, isDarkMode && { color: '#7AB5BC' }]}>
@@ -493,22 +751,36 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
           <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
             - Grade 1 : {openingG1} nets
           </Text>
-          <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            - Grade 2 : {openingG2} nets
-          </Text>
+          {isViewingLive && isAggregated && batchBreakdownRows.map((row) => (
+            <Text key={`open-${row.batch.id}`} style={[styles.receiptTextIndentExtra, { fontFamily: monospaceFont, fontSize: 11 }, isDarkMode && { color: '#B4D6D9' }]}>
+              • {row.label}: {row.openingG1} nets{row.openingG2 > 0 ? ` (+${row.openingG2} G2)` : ''}
+            </Text>
+          ))}
+          {openingG2 > 0 && (
+            <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+              - Grade 2 : {openingG2} nets
+            </Text>
+          )}
         </View>
 
         {/* 3. Stock: Closing Block */}
         <View style={styles.receiptBlock}>
           <Text style={[styles.receiptTextBold, { fontFamily: monospaceFont }, isDarkMode && { color: '#F0FDFA' }]}>
-            Stock: Closing {isViewingLive ? '(Current Bay Remaining)' : ''}
+            Stock: Closing {isViewingLive ? '(Current Remaining)' : ''}
           </Text>
           <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
             - Grade 1 : {closingG1} nets
           </Text>
-          <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            - Grade 2 : {closingG2} nets
-          </Text>
+          {isViewingLive && isAggregated && batchBreakdownRows.map((row) => (
+            <Text key={`close-${row.batch.id}`} style={[styles.receiptTextIndentExtra, { fontFamily: monospaceFont, fontSize: 11 }, isDarkMode && { color: '#B4D6D9' }]}>
+              • {row.label}: {row.closingG1} nets{row.closingG2 > 0 ? ` (+${row.closingG2} G2)` : ''}
+            </Text>
+          ))}
+          {(closingG2 > 0 || openingG2 > 0) && (
+            <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+              - Grade 2 : {closingG2} nets
+            </Text>
+          )}
         </View>
 
         <View style={styles.spacer} />
@@ -522,12 +794,16 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
           <Text style={[styles.receiptTextResult, { fontFamily: monospaceFont }, isDarkMode && { color: '#FDE68A' }]}>
             = {soldG1} nets
           </Text>
-          <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            Grade 2 : ({openingG2} nets - {closingG2} nets)
-          </Text>
-          <Text style={[styles.receiptTextResult, { fontFamily: monospaceFont }, isDarkMode && { color: '#FDE68A' }]}>
-            = {soldG2} nets
-          </Text>
+          {(openingG2 > 0 || closingG2 > 0 || soldG2 > 0) && (
+            <>
+              <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+                Grade 2 : ({openingG2} nets - {closingG2} nets)
+              </Text>
+              <Text style={[styles.receiptTextResult, { fontFamily: monospaceFont }, isDarkMode && { color: '#FDE68A' }]}>
+                = {soldG2} nets
+              </Text>
+            </>
+          )}
         </View>
 
         <View style={styles.spacer} />
@@ -535,12 +811,34 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
         {/* 5. Sales Block */}
         <View style={styles.receiptBlock}>
           <Text style={[styles.receiptTextBold, { fontFamily: monospaceFont }, isDarkMode && { color: '#F0FDFA' }]}>Sales: </Text>
-          <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            Grade 1 : {soldG1} nets * {setPriceG1} = <Text style={{ fontWeight: '800', color: isDarkMode ? '#F0FDFA' : '#0F172A' }}>{salesG1.toLocaleString()}</Text>
-          </Text>
-          <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            Grade 2 : {soldG2} nets * {setPriceG2} = <Text style={{ fontWeight: '800', color: isDarkMode ? '#F0FDFA' : '#0F172A' }}>{salesG2.toLocaleString()}</Text>
-          </Text>
+          {isAggregated ? (
+            <>
+              <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+                Grade 1 ({soldG1} nets total) = <Text style={{ fontWeight: '800', color: isDarkMode ? '#F0FDFA' : '#0F172A' }}>Ksh {salesG1.toLocaleString()}</Text>
+              </Text>
+              {isViewingLive && batchBreakdownRows.map((row) => (
+                <Text key={`sale-${row.batch.id}`} style={[styles.receiptTextIndentExtra, { fontFamily: monospaceFont, fontSize: 11 }, isDarkMode && { color: '#B4D6D9' }]}>
+                  • {row.label}: {row.soldG1 + row.soldG2} nets = Ksh {row.totalSales.toLocaleString()}
+                </Text>
+              ))}
+              {(salesG2 > 0 || soldG2 > 0) && (
+                <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+                  Grade 2 ({soldG2} nets) = <Text style={{ fontWeight: '800', color: isDarkMode ? '#F0FDFA' : '#0F172A' }}>Ksh {salesG2.toLocaleString()}</Text>
+                </Text>
+              )}
+            </>
+          ) : (
+            <>
+              <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+                Grade 1 : {soldG1} nets * {setPriceG1} = <Text style={{ fontWeight: '800', color: isDarkMode ? '#F0FDFA' : '#0F172A' }}>{salesG1.toLocaleString()}</Text>
+              </Text>
+              {(openingG2 > 0 || soldG2 > 0 || salesG2 > 0) && (
+                <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+                  Grade 2 : {soldG2} nets * {setPriceG2} = <Text style={{ fontWeight: '800', color: isDarkMode ? '#F0FDFA' : '#0F172A' }}>{salesG2.toLocaleString()}</Text>
+                </Text>
+              )}
+            </>
+          )}
         </View>
 
         <View style={styles.spacer} />
@@ -551,7 +849,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
           {creditEntries.length > 0 ? (
             creditEntries.map((cred, idx) => (
               <Text key={idx} style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-                {cred.grade === 'Grade 1' && idx === 0 ? 'Grade 1: ' : idx === 1 && cred.grade === 'Grade 2' ? 'Grade 2: ' : ''}
+                {isAggregated && cred.batchLabel ? `[${cred.batchLabel}] ` : ''}
                 {cred.buyerName} {cred.nets} nets * {cred.unitPrice} = {cred.amount.toLocaleString()}
               </Text>
             ))
@@ -576,7 +874,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
 
         <View style={styles.spacer} />
 
-        {/* 8. Expenses Block with Live Approval Actions */}
+        {/* 8. Expenses Block with Live Approval Actions (Single Per-Truck NCC) */}
         <View style={styles.receiptBlock}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
             <Text style={[styles.receiptTextBold, { fontFamily: monospaceFont }, isDarkMode && { color: '#F0FDFA' }]}>
@@ -589,35 +887,37 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
             )}
           </View>
 
-          {/* NCC Cess */}
-          <View style={styles.expenseApprovalRow}>
-            <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont, flex: 1 }, isDarkMode && { color: '#CFE9EC' }]}>
-              NCC : {nccNets} nets = {nccCess.toLocaleString()}
-            </Text>
-            <TouchableOpacity
-              style={[
-                styles.deductionStatusChip,
-                isNccPaid ? styles.chipPaid : styles.chipPending,
-                isDarkMode && {
-                  backgroundColor: '#256A71',
-                  borderWidth: 0.75,
-                  borderColor: isNccPaid ? '#7AB5BC' : '#FDE68A',
-                },
-              ]}
-              onPress={toggleNccCessPayment}
-              disabled={!isViewingLive}
-              activeOpacity={0.8}
-            >
-              <Ionicons
-                name={isNccPaid ? 'checkmark-circle' : 'time-outline'}
-                size={11}
-                color={isDarkMode ? (isNccPaid ? '#F0FDFA' : '#FDE68A') : (isNccPaid ? '#059669' : '#D97706')}
-              />
-              <Text style={[styles.chipText, { color: isDarkMode ? (isNccPaid ? '#F0FDFA' : '#FDE68A') : (isNccPaid ? '#059669' : '#D97706') }]}>
-                {isNccPaid ? 'PAID' : 'APPROVE PAID'}
+          {/* Single Per-Truck NCC Cess */}
+          {truckNccGroups.map((group) => (
+            <View key={group.plateKey} style={styles.expenseApprovalRow}>
+              <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont, flex: 1 }, isDarkMode && { color: '#CFE9EC' }]}>
+                {group.label}: {group.amount.toLocaleString()}
               </Text>
-            </TouchableOpacity>
-          </View>
+              <TouchableOpacity
+                style={[
+                  styles.deductionStatusChip,
+                  group.isPaid ? styles.chipPaid : styles.chipPending,
+                  isDarkMode && {
+                    backgroundColor: '#256A71',
+                    borderWidth: 0.75,
+                    borderColor: group.isPaid ? '#7AB5BC' : '#FDE68A',
+                  },
+                ]}
+                onPress={() => void toggleNccCessPayment(group.primaryBatch.id)}
+                disabled={!isViewingLive}
+                activeOpacity={0.8}
+              >
+                <Ionicons
+                  name={group.isPaid ? 'checkmark-circle' : 'time-outline'}
+                  size={11}
+                  color={isDarkMode ? (group.isPaid ? '#F0FDFA' : '#FDE68A') : (group.isPaid ? '#059669' : '#D97706')}
+                />
+                <Text style={[styles.chipText, { color: isDarkMode ? (group.isPaid ? '#F0FDFA' : '#FDE68A') : (group.isPaid ? '#059669' : '#D97706') }]}>
+                  {group.isPaid ? 'PAID' : 'APPROVE PAID'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ))}
 
           {/* Watchman Fee */}
           <View style={styles.expenseApprovalRow}>
@@ -634,8 +934,8 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
                   borderColor: isWatchmanPaid ? '#7AB5BC' : '#FDE68A',
                 },
               ]}
-              onPress={() => toggleExpensePaid('WATCHMAN')}
-              disabled={!isViewingLive}
+              onPress={() => void toggleExpensePaid(primaryWatchmanExpense?.id ?? 'WATCHMAN')}
+              disabled={!isViewingLive || !primaryWatchmanExpense}
               activeOpacity={0.8}
             >
               <Ionicons
@@ -664,8 +964,8 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
                   borderColor: isSweepersPaid ? '#7AB5BC' : '#FDE68A',
                 },
               ]}
-              onPress={() => toggleExpensePaid('CLEANER')}
-              disabled={!isViewingLive}
+              onPress={() => void toggleExpensePaid(primarySweeperExpense?.id ?? 'CLEANER')}
+              disabled={!isViewingLive || !primarySweeperExpense}
               activeOpacity={0.8}
             >
               <Ionicons
@@ -697,7 +997,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
                       borderColor: isExpPaid ? '#7AB5BC' : '#FDE68A',
                     },
                   ]}
-                  onPress={() => toggleExpensePaid(exp.id)}
+                  onPress={() => void toggleExpensePaid(exp.id)}
                   disabled={!isViewingLive}
                   activeOpacity={0.8}
                 >
@@ -727,7 +1027,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
               {dailyLaborers.map((worker) => (
                 <View key={worker.id} style={styles.expenseApprovalRow}>
                   <Text style={[styles.receiptTextIndentExtra, { fontFamily: monospaceFont, flex: 1 }, isDarkMode && { color: '#CFE9EC' }]}>
-                    {worker.workerName} ({worker.task}): {worker.agreedWage.toLocaleString()}
+                    {worker.workerName} ({worker.task}{isAggregated && batchLabelById.get(worker.batchId) ? ` • ${batchLabelById.get(worker.batchId)}` : ''}): {worker.agreedWage.toLocaleString()}
                   </Text>
                   <TouchableOpacity
                     style={[
@@ -840,7 +1140,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
             <Text style={[styles.approvalSignText, { fontFamily: monospaceFont }, isDarkMode && { color: '#FDE68A' }]}>
               {isViewingLive
                 ? `MASTER AUDIT SIGNATURE: Approved by ${effectiveMaster} on ${currentDateText}`
-                : `CLOSED DAY (READ-ONLY): Day ${activeRec?.dayNumber || ''} sealed on ${currentDateText}`}
+                : `CLOSED DAY (READ-ONLY): Day ${activeHistoryGroup?.dayNumber || activeRec?.dayNumber || ''} sealed on ${currentDateText}`}
             </Text>
           </View>
         ) : (
@@ -869,7 +1169,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
                 sellerName: currentUserName || 'Salesperson',
                 storeName: storeName || 'The Gem',
                 dateText: currentDateText,
-                truckPlate: currentBatch?.truckPlate,
+                truckPlate: truckPlatesSummary || primaryScopedBatch?.truckPlate,
                 g1Sold: soldG1,
                 g2Sold: soldG2,
                 grossSales: grossSalesSum,

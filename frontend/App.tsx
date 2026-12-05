@@ -61,8 +61,11 @@ import { DailyClosureReceipt } from './src/components/ui/DailyClosureReceipt';
 import { NotificationsModal } from './src/components/ui/NotificationsModal';
 import { BatchProduceModal } from './src/components/ui/BatchProduceModal';
 import { PinchZoomWrapper, ZoomControlsOverlay } from './src/components/ui/PinchZoomWrapper';
+import { AppAlertHost, installThemedAlert } from './src/components/ui/AppAlertHost';
 import { TextScaleProvider } from './src/utils/setupTextZoom';
 import { parseMpesaSmsText } from './src/utils/mpesaSmsParser';
+
+installThemedAlert();
 
 const KeepAliveTab = React.memo(
   ({ active, children }: { active: boolean; children: React.ReactNode }) => (
@@ -232,7 +235,7 @@ function MainScreen() {
     };
   }, [isAuthenticated, syncFromServer]);
   const [ledgerSubTab, setLedgerSubTab] = useState<'bookkeeping' | 'credit_records' | 'daily_closures'>('bookkeeping');
-  const [selectedLedgerBatchId, setSelectedLedgerBatchId] = useState<string>('');
+  const [selectedLedgerBatchId, setSelectedLedgerBatchId] = useState<string>('ALL');
   const [showLedgerBatchFilter, setShowLedgerBatchFilter] = useState<boolean>(false);
   const [selectedProduceFilter, setSelectedProduceFilter] = useState<string>('ALL');
   const [toastNotification, setToastNotification] = useState<{
@@ -269,7 +272,10 @@ function MainScreen() {
   );
 
   const ledgerBatch = useMemo(
-    () => allKnownBatches.find((b) => b.id === selectedLedgerBatchId) || currentBatch || allKnownBatches[0] || null,
+    () =>
+      selectedLedgerBatchId === 'ALL'
+        ? null
+        : allKnownBatches.find((b) => b.id === selectedLedgerBatchId) || currentBatch || allKnownBatches[0] || null,
     [allKnownBatches, selectedLedgerBatchId, currentBatch]
   );
 
@@ -1493,7 +1499,11 @@ function MainScreen() {
                             }}
                           >
                             <Text style={{ fontSize: 11, fontWeight: '700', color: isDarkMode ? '#7DD3FC' : '#0369A1' }}>
-                              {ledgerBatch ? `${ledgerBatch.batchNumber} (${ledgerBatch.truckPlate})` : 'Select Batch'}
+                              {selectedLedgerBatchId === 'ALL'
+                                ? 'All Batches (Consolidated)'
+                                : ledgerBatch
+                                  ? `${ledgerBatch.batchNumber} (${ledgerBatch.truckPlate})`
+                                  : 'Select Batch'}
                             </Text>
                           </View>
                         </View>
@@ -1506,8 +1516,30 @@ function MainScreen() {
 
                       {showLedgerBatchFilter && (
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: isDarkMode ? 'rgba(122, 181, 188, 0.25)' : '#E2E8F0' }}>
+                          <TouchableOpacity
+                            style={[
+                              styles.streamChip,
+                              isDarkMode && { backgroundColor: '#1B4F55', borderColor: '#7AB5BC' },
+                              selectedLedgerBatchId === 'ALL' && styles.streamChipActive,
+                              Platform.OS === 'web' && ({ cursor: 'pointer' } as any),
+                            ]}
+                            onPress={() => {
+                              setSelectedLedgerBatchId('ALL');
+                              setShowLedgerBatchFilter(false);
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.streamChipText,
+                                isDarkMode && { color: '#CFE9EC' },
+                                selectedLedgerBatchId === 'ALL' && styles.streamChipTextActive,
+                              ]}
+                            >
+                              All Batches (Main Consolidated)
+                            </Text>
+                          </TouchableOpacity>
                           {allKnownBatches.map((b) => {
-                            const isSelected = ledgerBatch?.id === b.id;
+                            const isSelected = selectedLedgerBatchId !== 'ALL' && ledgerBatch?.id === b.id;
                             return (
                               <TouchableOpacity
                                 key={b.id}
@@ -1543,14 +1575,14 @@ function MainScreen() {
                   {role === 'MERCHANT' && (
                     <MasterBatchLedgerReceipt
                       isDarkMode={isDarkMode}
-                      selectedBatchId={ledgerBatch?.id}
+                      selectedBatchId={selectedLedgerBatchId === 'ALL' ? 'ALL' : ledgerBatch?.id}
                       onEditMarketExpenses={() => setShowExpensesLabor(true)}
                     />
                   )}
 
                   {/* Today's Cash & M-Pesa Drawer */}
                   <FinancialSummaryCard
-                    selectedBatchId={ledgerBatch?.id}
+                    selectedBatchId={selectedLedgerBatchId === 'ALL' ? 'ALL' : ledgerBatch?.id}
                     onOpenReconciliation={() => setShowReconciliation(true)}
                     onOpenExpensesModal={() => setShowExpensesLabor(true)}
                     onOpenLaborModal={() => setShowExpensesLabor(true)}
@@ -1560,7 +1592,7 @@ function MainScreen() {
                   {role === 'MERCHANT' && (
                     <BatchDispatchReportCard
                       isDarkMode={isDarkMode}
-                      selectedBatchId={ledgerBatch?.id}
+                      selectedBatchId={selectedLedgerBatchId === 'ALL' ? 'ALL' : ledgerBatch?.id}
                     />
                   )}
                 </View>
@@ -1817,6 +1849,7 @@ export default function App() {
             <SafeAreaProvider>
               <TextScaleProvider>
                 <MainScreen />
+                <AppAlertHost />
               </TextScaleProvider>
             </SafeAreaProvider>
           </ClerkAuthBridge>
@@ -1831,6 +1864,7 @@ export default function App() {
         <SafeAreaProvider>
           <TextScaleProvider>
             <MainScreen />
+            <AppAlertHost />
           </TextScaleProvider>
         </SafeAreaProvider>
       </SellerOnlyBridge>
