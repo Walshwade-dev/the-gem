@@ -57,6 +57,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     batchProducts: allBatchProducts, 
     addBatchProduct, 
     deleteBatchProduct,
+    deleteBatch,
     createProductAndBatch,
     updateBatchPricing,
     updateBatchDetails,
@@ -837,6 +838,41 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                   <Text style={styles.adjustPricesToggleBtnText}>
                     {showEditBatchForm ? 'Close' : 'Edit Batch'}
                   </Text>
+                </TouchableOpacity>
+              )}
+
+              {currentBatch && (
+                <TouchableOpacity
+                  style={[styles.editBatchToggleBtn, { backgroundColor: '#DC2626' }]}
+                  onPress={() => {
+                    Alert.alert(
+                      'Delete Batch?',
+                      `Permanently remove "${currentBatch.batchNumber}" and all products in this batch?`,
+                      [
+                        { text: 'Cancel', style: 'cancel' },
+                        {
+                          text: 'Delete Batch',
+                          style: 'destructive',
+                          onPress: () => {
+                            void deleteBatch(currentBatch.id)
+                              .then(() => {
+                                onClose();
+                              })
+                              .catch((err) => {
+                                Alert.alert(
+                                  'Delete Failed',
+                                  err instanceof Error ? err.message : 'Unable to delete batch.'
+                                );
+                              });
+                          },
+                        },
+                      ]
+                    );
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="trash-outline" size={15} color="#FFFFFF" />
+                  <Text style={styles.adjustPricesToggleBtnText}>Delete</Text>
                 </TouchableOpacity>
               )}
             </View>

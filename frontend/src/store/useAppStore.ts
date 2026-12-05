@@ -173,6 +173,7 @@ export interface AppState {
   }) => Promise<void>;
   advanceBatchDay: () => Promise<void>;
   closeCurrentBatch: () => Promise<void>;
+  deleteBatch: (batchId: string) => Promise<void>;
   addBatchPhoto: (photoUrl: string, qualityNotes?: string) => void;
   batchProducts: BatchProduct[];
   addBatchProduct: (product: Omit<BatchProduct, 'id'>) => Promise<void>;
@@ -878,6 +879,47 @@ export const useAppStore = create<AppState>()(
         if (!batch) return;
         await apiFetch(`/batches/${batch.id}/close`, { method: 'POST', body: {} });
         await get().syncFromServer();
+      },
+
+      deleteBatch: async (batchId) => {
+        const state = get();
+        const prevCurrent = state.currentBatch;
+        const prevHistorical = state.historicalBatches;
+        const prevProducts = state.batchProducts;
+        const prevAllocations = state.allocations;
+        const prevSelectedId = state.selectedBatchId;
+
+        const remainingBatches = [prevCurrent, ...prevHistorical].filter(
+          (b): b is TruckBatch => Boolean(b && b.id !== batchId)
+        );
+        const nextCurrent =
+          prevCurrent?.id === batchId
+            ? remainingBatches.find((b) => b.status === 'ACTIVE') ?? remainingBatches[0] ?? null
+            : prevCurrent;
+        const nextHistorical = nextCurrent
+          ? remainingBatches.filter((b) => b.id !== nextCurrent.id)
+          : [];
+
+        set({
+          selectedBatchId: nextCurrent?.id ?? null,
+          currentBatch: nextCurrent,
+          historicalBatches: nextHistorical,
+          batchProducts: prevProducts.filter((p) => p.batchId !== batchId),
+          allocations: prevAllocations.filter((a) => a.batchId !== batchId),
+        });
+
+        try {
+          await apiFetch(`/batches/${batchId}`, { method: 'DELETE' });
+        } catch (err) {
+          set({
+            selectedBatchId: prevSelectedId,
+            currentBatch: prevCurrent,
+            historicalBatches: prevHistorical,
+            batchProducts: prevProducts,
+            allocations: prevAllocations,
+          });
+          throw err;
+        }
       },
 
       addBatchPhoto: () => {

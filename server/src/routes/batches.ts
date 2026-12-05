@@ -590,6 +590,63 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
     return reply.send({ product });
   });
 
+  app.delete('/batches/:id', { preHandler: [authenticate, requireMaster] }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const auth = request.auth!;
+
+    const [existing] = await db
+      .select()
+      .from(truckBatches)
+      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, auth.masterId)))
+      .limit(1);
+    if (!existing) return reply.code(404).send({ error: 'BATCH_NOT_FOUND' });
+
+    const now = new Date();
+    const deletedNotes = existing.qualityNotes?.startsWith('[DELETED]')
+      ? existing.qualityNotes
+      : `[DELETED] ${existing.qualityNotes || ''}`.trim();
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(stockAssignments)
+        .set({ status: 'REVOKED', closedAt: now })
+        .where(
+          and(
+            eq(stockAssignments.batchId, id),
+            eq(stockAssignments.masterId, auth.masterId),
+            eq(stockAssignments.status, 'ACTIVE')
+          )
+        );
+
+      await tx
+        .delete(batchProducts)
+        .where(and(eq(batchProducts.batchId, id), eq(batchProducts.masterId, auth.masterId)));
+
+      await tx
+        .update(truckBatches)
+        .set({
+          status: 'CLOSED',
+          closedAt: now,
+          qualityNotes: deletedNotes,
+        })
+        .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, auth.masterId)));
+
+      await writeAuditEvent(tx, {
+        masterId: auth.masterId,
+        actorType: 'MASTER',
+        actorId: auth.userId,
+        actorRole: 'MERCHANT',
+        entityType: 'truck_batch',
+        entityId: id,
+        action: 'BATCH_DELETED',
+        outcome: 'SUCCESS',
+        afterState: { batchNumber: existing.batchNumber },
+      });
+    });
+
+    return reply.send({ ok: true, id });
+  });
+
   app.delete('/products/:id', { preHandler: [authenticate, requireMaster] }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const [deleted] = await db

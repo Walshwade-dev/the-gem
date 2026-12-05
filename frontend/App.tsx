@@ -83,6 +83,7 @@ function MainScreen() {
     customerCredits,
     batchProducts,
     deleteBatchProduct,
+    deleteBatch,
     selectActiveBatch,
     approveCreditSale,
     rejectCreditSale,
@@ -102,6 +103,7 @@ function MainScreen() {
       customerCredits: s.customerCredits,
       batchProducts: s.batchProducts,
       deleteBatchProduct: s.deleteBatchProduct,
+      deleteBatch: s.deleteBatch,
       selectActiveBatch: s.selectActiveBatch,
       approveCreditSale: s.approveCreditSale,
       rejectCreditSale: s.rejectCreditSale,
@@ -1093,12 +1095,13 @@ function MainScreen() {
                       }}
                       activeOpacity={0.88}
                     >
-                      {/* Row 1: Batch ID */}
+                      {/* Row 1: Batch ID & Master Delete */}
                       <View style={styles.batchIdRow}>
                         <View
                           style={[
                             styles.produceBatchBadge,
                             isDarkMode && styles.produceBatchBadgeDark,
+                            { flexShrink: 1 },
                           ]}
                         >
                           <Text
@@ -1111,6 +1114,49 @@ function MainScreen() {
                             {batch.batchNumber}
                           </Text>
                         </View>
+                        {role === 'MERCHANT' && (
+                          <TouchableOpacity
+                            style={{
+                              padding: 6,
+                              borderRadius: 8,
+                              backgroundColor: isDarkMode ? 'rgba(220, 38, 38, 0.2)' : '#FEE2E2',
+                            }}
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                            activeOpacity={0.75}
+                            onPress={(e) => {
+                              e.stopPropagation?.();
+                              Alert.alert(
+                                'Delete Batch?',
+                                `Permanently remove "${batch.batchNumber}" (${batch.remainingGrade1Nets + batch.remainingGrade2Nets} nets) and its products?`,
+                                [
+                                  { text: 'Cancel', style: 'cancel' },
+                                  {
+                                    text: 'Delete Batch',
+                                    style: 'destructive',
+                                    onPress: () => {
+                                      void deleteBatch(batch.id)
+                                        .then(() => {
+                                          setToastNotification({
+                                            type: 'INFO',
+                                            title: 'Batch Deleted',
+                                            message: `"${batch.batchNumber}" removed.`,
+                                          });
+                                        })
+                                        .catch((err) => {
+                                          Alert.alert(
+                                            'Delete Failed',
+                                            err instanceof Error ? err.message : 'Unable to delete batch.'
+                                          );
+                                        });
+                                    },
+                                  },
+                                ]
+                              );
+                            }}
+                          >
+                            <Ionicons name="trash-outline" size={16} color="#DC2626" />
+                          </TouchableOpacity>
+                        )}
                       </View>
 
                       {/* Row 2: Source & Delivering Truck in the same line */}
@@ -2603,6 +2649,8 @@ const styles = StyleSheet.create({
   batchIdRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
     marginBottom: 5,
   },
   batchSourceTruckRow: {

@@ -246,9 +246,18 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
     const [marketSession] = marketSessionRows;
     const [activeLockdown] = activeLockdownRows;
 
+    const deletedBatchIds = new Set(
+      batchesRaw
+        .filter((b) => (b.qualityNotes ?? '').startsWith('[DELETED]'))
+        .map((b) => b.id)
+    );
+    const activeBatchesRaw = batchesRaw.filter((b) => !deletedBatchIds.has(b.id));
+    const activeAssignmentsRaw = assignmentsRaw.filter((a) => !deletedBatchIds.has(a.batchId));
+    const activeProductRows = productRows.filter((p) => !deletedBatchIds.has(p.batchId));
+
     const [batches, assignments] = await Promise.all([
       Promise.all(
-        batchesRaw.map(async (b) => {
+        activeBatchesRaw.map(async (b) => {
           const [poolG1, poolG2, totalRemainingG1, totalRemainingG2] = await Promise.all([
             getBatchPoolNominalGrams(db, b.id, 'GRADE_1'),
             getBatchPoolNominalGrams(db, b.id, 'GRADE_2'),
@@ -265,7 +274,7 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
         })
       ),
       Promise.all(
-        assignmentsRaw.map(async (a) => {
+        activeAssignmentsRaw.map(async (a) => {
           const [
             initialGrade1NominalGrams,
             initialGrade2NominalGrams,
@@ -304,7 +313,7 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
       expenses: expenseRows,
       expenseCategories: categoryRows,
       casualLaborers: laborerRows,
-      batchProducts: productRows,
+      batchProducts: activeProductRows,
       reconciliations: reconciliationRows,
       acknowledgments: acknowledgmentRows,
       priceApprovals: approvalRows,

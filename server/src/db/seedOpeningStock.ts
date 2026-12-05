@@ -80,6 +80,49 @@ export async function ensureDay3OpeningStock(db: AppDb): Promise<void> {
   const businessDate = getNairobiBusinessDate();
 
   for (const master of allMasters) {
+    // Clean up any legacy ~499/500-net Narok test batch while preserving NAROK-06DEC26-KDL031P
+    const masterBatches = await db
+      .select()
+      .from(schema.truckBatches)
+      .where(eq(schema.truckBatches.masterId, master.id));
+
+    for (const b of masterBatches) {
+      const isTargetTestNarok =
+        b.batchNumber !== 'NAROK-06DEC26-KDL031P' &&
+        b.status === 'ACTIVE' &&
+        b.netsLoaded >= 400 &&
+        (/narok/i.test(b.originRegionName || '') || /narok/i.test(b.batchNumber || '')) &&
+        !(b.qualityNotes ?? '').startsWith('[DELETED]');
+
+      if (!isTargetTestNarok) continue;
+
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        await tx
+          .update(schema.stockAssignments)
+          .set({ status: 'REVOKED', closedAt: now })
+          .where(
+            and(
+              eq(schema.stockAssignments.batchId, b.id),
+              eq(schema.stockAssignments.masterId, master.id),
+              eq(schema.stockAssignments.status, 'ACTIVE')
+            )
+          );
+        await tx
+          .delete(schema.batchProducts)
+          .where(and(eq(schema.batchProducts.batchId, b.id), eq(schema.batchProducts.masterId, master.id)));
+        await tx
+          .update(schema.truckBatches)
+          .set({
+            status: 'CLOSED',
+            closedAt: now,
+            qualityNotes: `[DELETED] ${b.qualityNotes || ''}`.trim(),
+          })
+          .where(eq(schema.truckBatches.id, b.id));
+      });
+      console.log(`[seedOpeningStock] Removed test Narok batch ${b.batchNumber} (${b.netsLoaded} nets) for ${master.fullName}`);
+    }
+
     let [tariff] = await db
       .select()
       .from(schema.nccTariffs)
