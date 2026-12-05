@@ -83,10 +83,7 @@ export const NewBatchModal: React.FC<NewBatchModalProps> = ({ visible, onClose }
         nccCessPaid: cess,
         initialGrade1Nets: g1,
         initialGrade2Nets: g2,
-        photoUrls: [
-          'https://images.unsplash.com/photo-1618512496248-a07fe83aa8cb?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1580201092675-a0a6a6cafbb1?w=800&auto=format&fit=crop&q=80'
-        ],
+        photoUrls: [],
         qualityNotes: qualityNotes.trim()
       });
 

@@ -5,13 +5,12 @@ export function buildPochiPaymentSms(params: {
   buyerName?: string;
 }): string {
   const num = (params.pochiNumber || '0115148000').trim();
-  const buyerLine = params.buyerName?.trim() ? `\nBuyer: ${params.buyerName.trim()}` : '';
   return (
     `THE GEM — OFFICIAL PAYMENT DETAILS\n` +
     `Pay via M-Pesa / Pochi la Biashara to:\n` +
     `${num}\n` +
     `Amount: KES ${Math.round(params.amountKsh).toLocaleString()}\n` +
-    `Order: ${params.itemDesc}${buyerLine}\n` +
+    `Order: ${params.itemDesc}\n` +
     `Please reply or share your M-Pesa confirmation code after paying.`
   );
 }

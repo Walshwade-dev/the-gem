@@ -4,10 +4,16 @@ import { createClerkTokenVerifier } from './auth/tokens.js';
 import { AfricasTalkingSmsProvider, ConsoleSmsProvider, SimGatewaySmsProvider } from './providers/sms.js';
 import { startScheduler } from './jobs/scheduler.js';
 import { buildApp } from './app.js';
+import { ensureDay3OpeningStock } from './db/seedOpeningStock.js';
 
 async function main() {
   const config = loadConfig();
   const { pool, db } = createDbPool(config.DATABASE_URL);
+  try {
+    await ensureDay3OpeningStock(db);
+  } catch (err) {
+    console.error('[seedOpeningStock] Non-fatal seed warning:', err);
+  }
   const clerkVerifier = createClerkTokenVerifier(config.CLERK_SECRET_KEY);
   const smsProvider =
     config.SMS_PROVIDER === 'africastalking' &&

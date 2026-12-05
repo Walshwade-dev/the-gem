@@ -20,6 +20,7 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
 import { confirmAndRevokeAssignment } from '../../utils/revokeAssignmentPrompt';
 import { useAppStore } from '../../store/useAppStore';
@@ -78,7 +79,43 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = ({
     setMasterPhoneNumber,
     incrementSimSmsSent,
     createClerkUser,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      role: s.role,
+      currentUserId: s.currentUserId,
+      currentUserName: s.currentUserName,
+      storeName: s.storeName,
+      currentUserPhone: s.currentUserPhone,
+      currentUserNationalId: s.currentUserNationalId,
+      updateMasterProfile: s.updateMasterProfile,
+      setBatchDay: s.setBatchDay,
+      customerCredits: s.customerCredits,
+      allocations: s.allocations,
+      currentBatch: s.currentBatch,
+      merchantPolicyAccepted: s.merchantPolicyAccepted,
+      merchantPolicyAcceptedAt: s.merchantPolicyAcceptedAt,
+      sellerPolicyAccepted: s.sellerPolicyAccepted,
+      sellerPolicyAcceptedAt: s.sellerPolicyAcceptedAt,
+      acceptPolicy: s.acceptPolicy,
+      acknowledgeStockAllocation: s.acknowledgeStockAllocation,
+      reportStockDiscrepancy: s.reportStockDiscrepancy,
+      masterName: s.masterName,
+      acceptedPaymentModes: s.acceptedPaymentModes,
+      togglePaymentMode: s.togglePaymentMode,
+      revokeSellerAssignment: s.revokeSellerAssignment,
+      simSmsGatewayEnabled: s.simSmsGatewayEnabled,
+      simSmsSentCount: s.simSmsSentCount,
+      selectedSimSubId: s.selectedSimSubId,
+      pochiPhoneNumber: s.pochiPhoneNumber,
+      masterPhoneNumber: s.masterPhoneNumber,
+      setSimSmsGatewayEnabled: s.setSimSmsGatewayEnabled,
+      setSelectedSimSubId: s.setSelectedSimSubId,
+      setPochiPhoneNumber: s.setPochiPhoneNumber,
+      setMasterPhoneNumber: s.setMasterPhoneNumber,
+      incrementSimSmsSent: s.incrementSimSmsSent,
+      createClerkUser: s.createClerkUser,
+    }))
+  );
 
   const [activeSims, setActiveSims] = useState<SimSlotInfo[]>([]);
   const [testSmsPhone, setTestSmsPhone] = useState('');

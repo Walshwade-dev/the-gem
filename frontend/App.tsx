@@ -20,6 +20,8 @@ import {
   Platform,
   AppState,
   RefreshControl,
+  DeviceEventEmitter,
+  NativeModules,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -58,7 +60,16 @@ import { CreditRecordsView } from './src/components/ui/CreditRecordsView';
 import { DailyClosureReceipt } from './src/components/ui/DailyClosureReceipt';
 import { NotificationsModal } from './src/components/ui/NotificationsModal';
 import { BatchProduceModal } from './src/components/ui/BatchProduceModal';
-import { PinchZoomWrapper } from './src/components/ui/PinchZoomWrapper';
+import { PinchZoomWrapper, ZoomControlsOverlay } from './src/components/ui/PinchZoomWrapper';
+import { TextScaleProvider } from './src/utils/setupTextZoom';
+import { parseMpesaSmsText } from './src/utils/mpesaSmsParser';
+
+const KeepAliveTab = React.memo(
+  ({ active, children }: { active: boolean; children: React.ReactNode }) => (
+    <View style={active ? undefined : styles.hiddenTab}>{children}</View>
+  ),
+  (prev, next) => !prev.active && !next.active
+);
 
 function MainScreen() {
   const {
@@ -78,6 +89,7 @@ function MainScreen() {
     resetToSampleData,
     syncFromServer,
     isDarkMode,
+    setLastIncomingMpesaSms,
   } = useAppStore(
     useShallow((s) => ({
       isLockedDown: s.isLockedDown,
@@ -96,6 +108,7 @@ function MainScreen() {
       resetToSampleData: s.resetToSampleData,
       syncFromServer: s.syncFromServer,
       isDarkMode: s.isDarkMode,
+      setLastIncomingMpesaSms: s.setLastIncomingMpesaSms,
     }))
   );
 
@@ -155,20 +168,57 @@ function MainScreen() {
   }>({ visible: false, images: [], initialIndex: 0 });
 
   // Bottom Liquid Glass Navigation State & Filter Chips
+  const scrollRef = React.useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [activeNavTab, setActiveNavTab] = useState<MainAppTab>('sales');
+  const [visitedTabs, setVisitedTabs] = useState<Record<MainAppTab, boolean>>({
+    sales: true,
+    catalog: false,
+    credits: false,
+    profile: false,
+  });
+
+  const navigateToTab = React.useCallback((tab: MainAppTab) => {
+    setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+    setActiveNavTab(tab);
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, []);
+
   useSimSmsGateway();
+
+  // Keep Android M-Pesa / Pochi la Biashara SMS listener active across all screens
+  useEffect(() => {
+    if (!isAuthenticated || Platform.OS !== 'android') return;
+    NativeModules.MpesaSmsModule?.startListening?.();
+    const sub = DeviceEventEmitter.addListener(
+      'onMpesaSmsReceived',
+      (payload: { sender?: string; body?: string; message?: string }) => {
+        const rawBody = payload?.body || payload?.message || '';
+        if (!rawBody.trim()) return;
+        const parsed = parseMpesaSmsText(rawBody);
+        setLastIncomingMpesaSms({
+          ...parsed,
+          rawBody,
+          sender: payload?.sender,
+          receivedAt: Date.now(),
+        });
+      }
+    );
+    return () => {
+      sub.remove();
+    };
+  }, [isAuthenticated, setLastIncomingMpesaSms]);
 
   // Keep Master and Seller views synchronized with live server sales/stock/ledger changes
   useEffect(() => {
     if (!isAuthenticated) return;
     syncFromServer();
-  }, [isAuthenticated, activeNavTab, syncFromServer]);
+  }, [isAuthenticated, syncFromServer]);
 
   useEffect(() => {
     if (!isAuthenticated) return;
     const interval = setInterval(() => {
       syncFromServer();
-    }, 10000);
+    }, 30000);
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         syncFromServer();
@@ -268,21 +318,21 @@ function MainScreen() {
     (streamSellerFilter !== 'ALL' ? 1 : 0) +
     (role === 'MERCHANT' && streamBatchFilter !== 'ALL' ? 1 : 0);
 
-  const produceFilterOptions: FilterChipOption[] = [
+  const produceFilterOptions: FilterChipOption[] = useMemo(() => [
     { id: 'ALL', label: 'All Stock', count: batchProducts.length },
     { id: 'GRADE_1', label: 'Grade 1', count: batchProducts.filter(p => p.grade === 'GRADE_1').length },
     { id: 'GRADE_2', label: 'Grade 2', count: batchProducts.filter(p => p.grade === 'GRADE_2').length },
     { id: '100KG', label: '100kg Nets', count: batchProducts.filter(p => p.packaging === '100KG_NET').length },
     { id: '50KG', label: '50kg Bags', count: batchProducts.filter(p => p.packaging === '50KG_BAG').length },
-  ];
+  ], [batchProducts]);
 
-  const filteredProduce = batchProducts.filter(item => {
+  const filteredProduce = useMemo(() => batchProducts.filter(item => {
     if (selectedProduceFilter === 'GRADE_1') return item.grade === 'GRADE_1';
     if (selectedProduceFilter === 'GRADE_2') return item.grade === 'GRADE_2';
     if (selectedProduceFilter === '100KG') return item.packaging === '100KG_NET';
     if (selectedProduceFilter === '50KG') return item.packaging === '50KG_BAG';
     return true;
-  });
+  }), [batchProducts, selectedProduceFilter]);
 
   // If system detects breach or panic triggered, freeze entire UI
   if (isLockedDown) {
@@ -336,7 +386,7 @@ function MainScreen() {
         {/* 1. Brand Header (Clean Top Bar with Faceted Onion Identity) */}
         <Header 
           onOpenCreditLedger={() => {
-            setActiveNavTab('credits');
+            navigateToTab('credits');
             setLedgerSubTab('credit_records');
           }}
           onOpenNotifications={() => setShowNotifications(true)}
@@ -355,6 +405,7 @@ function MainScreen() {
 
         <PinchZoomWrapper>
         <ScrollView 
+          ref={scrollRef}
           style={[styles.scrollView, isDarkMode && styles.scrollViewDark]}
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
@@ -372,8 +423,9 @@ function MainScreen() {
           }
         >
           {/* TAB 1: LIVE SALES & OPERATIONS */}
-          {activeNavTab === 'sales' && (
-            role === 'MERCHANT' && !hasSelectedSalesBatch && activeBatchesList.length > 0 ? (
+          {visitedTabs.sales && (
+            <KeepAliveTab active={activeNavTab === 'sales'}>
+            {role === 'MERCHANT' && !hasSelectedSalesBatch && activeBatchesList.length > 0 ? (
               <View style={styles.salesBatchPickerSection}>
                 <View style={styles.tabSectionHeader}>
                   <Text style={[styles.tabSectionTitle, isDarkMode && { color: '#F0FDFA' }]}>
@@ -513,7 +565,7 @@ function MainScreen() {
               {/* 2. Active Truck Batch & Current Stock Card */}
               <BatchOverviewCard 
                 onOpenNewBatchModal={() => {
-                  setActiveNavTab('catalog');
+                  navigateToTab('catalog');
                   setBatchModalInitialMode('add');
                   setShowBatchProduceModal(true);
                 }}
@@ -947,11 +999,13 @@ function MainScreen() {
                 </TouchableOpacity>
               </View>
             </>
-            )
+            )}
+            </KeepAliveTab>
           )}
 
           {/* TAB 2: PRODUCTS (CATALOG, BATCH CREATION & PRICE GOVERNANCE) */}
-          {activeNavTab === 'catalog' && (
+          {visitedTabs.catalog && (
+            <KeepAliveTab active={activeNavTab === 'catalog'}>
             <View style={{ paddingTop: 6 }}>
               <View style={styles.tabSectionHeader}>
                 <Text style={[styles.tabSectionTitle, isDarkMode && { color: '#F0FDFA' }]}>
@@ -1233,10 +1287,12 @@ function MainScreen() {
                 </>
               )}
             </View>
+            </KeepAliveTab>
           )}
 
           {/* TAB 3: LEDGER (BOOKKEEPING, CREDIT RECORDS & DAILY COB CLOSURES) */}
-          {activeNavTab === 'credits' && (
+          {visitedTabs.credits && (
+            <KeepAliveTab active={activeNavTab === 'credits'}>
             <View style={{ paddingTop: 6 }}>
               {role === 'SELLER' ? (
                 /* Seller View: Dedicated Debtor Ledger for Today & Active Unpaid Debts */
@@ -1478,10 +1534,12 @@ function MainScreen() {
                 </View>
               )}
             </View>
+            </KeepAliveTab>
           )}
 
           {/* TAB 4: USER PROFILE, POLICIES & ACCOUNT */}
-          {activeNavTab === 'profile' && (
+          {visitedTabs.profile && (
+            <KeepAliveTab active={activeNavTab === 'profile'}>
             <View style={{ paddingTop: 6 }}>
               <View style={styles.tabSectionHeader}>
                 <Text style={[styles.tabSectionTitle, isDarkMode && { color: '#F0FDFA' }]}>
@@ -1494,7 +1552,7 @@ function MainScreen() {
 
               <UserProfileSection
                 onOpenCreditLedger={() => {
-                  setActiveNavTab('credits');
+                  navigateToTab('credits');
                   setLedgerSubTab('credit_records');
                 }}
                 onOpenSellerModal={() => {
@@ -1512,7 +1570,7 @@ function MainScreen() {
                         { 
                           text: 'Go to Products', 
                           onPress: () => {
-                            setActiveNavTab('catalog');
+                            navigateToTab('catalog');
                           } 
                         }
                       ]
@@ -1527,6 +1585,7 @@ function MainScreen() {
                 isDarkMode={isDarkMode}
               />
             </View>
+            </KeepAliveTab>
           )}
         </ScrollView>
         </PinchZoomWrapper>
@@ -1538,85 +1597,106 @@ function MainScreen() {
             if (tab === 'sales' && role === 'MERCHANT') {
               setHasSelectedSalesBatch(false);
             }
-            setActiveNavTab(tab);
+            navigateToTab(tab);
           }}
           isDarkMode={isDarkMode}
           creditBadgeCount={pendingCreditRequests.length}
         />
 
+        {/* Text Magnification Controls Overlay (rendered above bottom menu dock) */}
+        <ZoomControlsOverlay />
+
         {/* Interactive Modals */}
-        <ReconciliationModal 
-          visible={showReconciliation}
-          onClose={() => setShowReconciliation(false)}
-        />
+        {showReconciliation && (
+          <ReconciliationModal 
+            visible={showReconciliation}
+            onClose={() => setShowReconciliation(false)}
+          />
+        )}
 
-        <CreditLedgerModal
-          visible={showCreditLedger}
-          onClose={() => setShowCreditLedger(false)}
-        />
+        {showCreditLedger && (
+          <CreditLedgerModal
+            visible={showCreditLedger}
+            onClose={() => setShowCreditLedger(false)}
+          />
+        )}
 
-        <NewBatchModal
-          visible={showNewBatch}
-          onClose={() => setShowNewBatch(false)}
-        />
+        {showNewBatch && (
+          <NewBatchModal
+            visible={showNewBatch}
+            onClose={() => setShowNewBatch(false)}
+          />
+        )}
 
-        <ExpensesLaborModal
-          visible={showExpensesLabor}
-          onClose={() => setShowExpensesLabor(false)}
-          selectedBatchId={ledgerBatch?.id}
-        />
+        {showExpensesLabor && (
+          <ExpensesLaborModal
+            visible={showExpensesLabor}
+            onClose={() => setShowExpensesLabor(false)}
+            selectedBatchId={ledgerBatch?.id}
+          />
+        )}
 
-        <SellerManagementModal
-          visible={showSellerManagement}
-          onClose={() => setShowSellerManagement(false)}
-          onNavigateToProducts={() => setActiveNavTab('catalog')}
-        />
+        {showSellerManagement && (
+          <SellerManagementModal
+            visible={showSellerManagement}
+            onClose={() => setShowSellerManagement(false)}
+            onNavigateToProducts={() => navigateToTab('catalog')}
+          />
+        )}
 
-        <AuthModal
-          visible={showAuth}
-          initialRole={authRole}
-          onClose={() => setShowAuth(false)}
-        />
+        {showAuth && (
+          <AuthModal
+            visible={showAuth}
+            initialRole={authRole}
+            onClose={() => setShowAuth(false)}
+          />
+        )}
 
-        <NotificationsModal
-          visible={showNotifications}
-          onClose={() => setShowNotifications(false)}
-          onNavigateToCredits={() => {
-            setActiveNavTab('credits');
-            setLedgerSubTab('credit_records');
-          }}
-          onNavigateToReconciliation={() => setShowReconciliation(true)}
-          isDarkMode={isDarkMode}
-        />
+        {showNotifications && (
+          <NotificationsModal
+            visible={showNotifications}
+            onClose={() => setShowNotifications(false)}
+            onNavigateToCredits={() => {
+              navigateToTab('credits');
+              setLedgerSubTab('credit_records');
+            }}
+            onNavigateToReconciliation={() => setShowReconciliation(true)}
+            isDarkMode={isDarkMode}
+          />
+        )}
 
         {/* Batch Produce, Photos & Packaging Modal */}
-        <BatchProduceModal
-          visible={showBatchProduceModal}
-          initialMode={batchModalInitialMode}
-          batchId={selectedBatchId}
-          onClose={() => setShowBatchProduceModal(false)}
-          onSelectProductForSale={(prod) => {
-            if (prod.batchId) {
-              selectActiveBatch(prod.batchId);
-            }
-            setHasSelectedSalesBatch(true);
-            setActiveNavTab('sales');
-            setToastNotification({
-              type: 'INFO',
-              title: 'Selected Produce Pack',
-              message: `Switched to sales logger for ${prod.title}.`,
-            });
-          }}
-          isDarkMode={isDarkMode}
-        />
+        {showBatchProduceModal && (
+          <BatchProduceModal
+            visible={showBatchProduceModal}
+            initialMode={batchModalInitialMode}
+            batchId={selectedBatchId}
+            onClose={() => setShowBatchProduceModal(false)}
+            onSelectProductForSale={(prod) => {
+              if (prod.batchId) {
+                selectActiveBatch(prod.batchId);
+              }
+              setHasSelectedSalesBatch(true);
+              navigateToTab('sales');
+              setToastNotification({
+                type: 'INFO',
+                title: 'Selected Produce Pack',
+                message: `Switched to sales logger for ${prod.title}.`,
+              });
+            }}
+            isDarkMode={isDarkMode}
+          />
+        )}
 
         {/* Expandable Full-Screen Image Viewer */}
-        <ImageLightboxModal
-          visible={lightboxState.visible}
-          images={lightboxState.images}
-          initialIndex={lightboxState.initialIndex}
-          onClose={() => setLightboxState((prev) => ({ ...prev, visible: false }))}
-        />
+        {lightboxState.visible && (
+          <ImageLightboxModal
+            visible={lightboxState.visible}
+            images={lightboxState.images}
+            initialIndex={lightboxState.initialIndex}
+            onClose={() => setLightboxState((prev) => ({ ...prev, visible: false }))}
+          />
+        )}
       </View>
     </View>
   );
@@ -1625,7 +1705,8 @@ function MainScreen() {
 function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
   const { isLoaded, isSignedIn, getToken } = useAuth();
   const clerk = useClerk();
-  const { syncMasterWithClerk, restoreSellerSession } = useAppStore();
+  const syncMasterWithClerk = useAppStore((s) => s.syncMasterWithClerk);
+  const restoreSellerSession = useAppStore((s) => s.restoreSellerSession);
   const handledCallbackRef = React.useRef(false);
 
   useEffect(() => {
@@ -1672,7 +1753,7 @@ function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
 }
 
 function SellerOnlyBridge({ children }: { children: React.ReactNode }) {
-  const { restoreSellerSession } = useAppStore();
+  const restoreSellerSession = useAppStore((s) => s.restoreSellerSession);
   useEffect(() => {
     void restoreSellerSession();
   }, [restoreSellerSession]);
@@ -1688,7 +1769,9 @@ export default function App() {
         <ClerkProvider publishableKey={clerkPublishableKey} tokenCache={clerkTokenCache}>
           <ClerkAuthBridge>
             <SafeAreaProvider>
-              <MainScreen />
+              <TextScaleProvider>
+                <MainScreen />
+              </TextScaleProvider>
             </SafeAreaProvider>
           </ClerkAuthBridge>
         </ClerkProvider>
@@ -1700,7 +1783,9 @@ export default function App() {
     <StartupSplashGate>
       <SellerOnlyBridge>
         <SafeAreaProvider>
-          <MainScreen />
+          <TextScaleProvider>
+            <MainScreen />
+          </TextScaleProvider>
         </SafeAreaProvider>
       </SellerOnlyBridge>
     </StartupSplashGate>
@@ -1708,6 +1793,9 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  hiddenTab: {
+    display: 'none',
+  },
   rootBackground: {
     flex: 1,
     backgroundColor: THEME.colors.background,

@@ -27,6 +27,11 @@ import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
 import { BatchProduct, ProduceGrade } from '../../types';
 import { ImageLightboxModal, LightboxImageItem } from './ImageLightboxModal';
+import {
+  buildProductShareText,
+  formatPaymentModesLabel,
+  shareCardScreenshot,
+} from '../../utils/productShare';
 
 interface BatchProduceModalProps {
   visible: boolean;
@@ -56,6 +61,8 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     updateBatchPricing,
     updateBatchDetails,
     updateBatchProduct,
+    acceptedPaymentModes,
+    pochiPhoneNumber,
   } = useAppStore();
 
   const currentBatch =
@@ -85,6 +92,10 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
   const [editProdPrice, setEditProdPrice] = useState('');
   const [editProdMinPrice, setEditProdMinPrice] = useState('');
   const [editProdDescription, setEditProdDescription] = useState('');
+  const [editProdPhoto1, setEditProdPhoto1] = useState<string | null>(null);
+  const [editProdPhoto2, setEditProdPhoto2] = useState<string | null>(null);
+  const advertCardCaptureRef = useRef<React.ComponentRef<typeof View>>(null);
+  const [isSharingCard, setIsSharingCard] = useState(false);
 
   // Price adjustment form states (for adjusting selling prices as days move)
   const [adjPriceG1, setAdjPriceG1] = useState(
@@ -141,7 +152,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
   const [uploadDescription, setUploadDescription] = useState('');
 
   // Grade 2 Configuration
-  const [hasGrade2Stock, setHasGrade2Stock] = useState(true);
+  const [hasGrade2Stock, setHasGrade2Stock] = useState(false);
   const [uploadPriceGrade2, setUploadPriceGrade2] = useState('800');
   const [uploadMinPriceGrade2, setUploadMinPriceGrade2] = useState('700');
   const [uploadStockGrade2, setUploadStockGrade2] = useState('20');
@@ -155,6 +166,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
   const [uploadPhotoUriG2_1, setUploadPhotoUriG2_1] = useState<string | null>(null);
   const [uploadPhotoUriG2_2, setUploadPhotoUriG2_2] = useState<string | null>(null);
   const [uploadTags, setUploadTags] = useState<string[]>(['New Stock', 'Grade 1', 'Cured Dry']);
+  const [uploadDayNumber, setUploadDayNumber] = useState<number>(1);
   const [uploadStep, setUploadStep] = useState<1 | 2>(1);
   const [advertPreviewProduct, setAdvertPreviewProduct] = useState<BatchProduct | null>(null);
 
@@ -170,7 +182,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     setUploadMinPrice('');
     setUploadAvailableBags('');
     setUploadDescription('');
-    setHasGrade2Stock(true);
+    setHasGrade2Stock(false);
     setUploadPriceGrade2('');
     setUploadMinPriceGrade2('');
     setUploadStockGrade2('');
@@ -182,6 +194,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     setUploadPhotoUriG2_1(null);
     setUploadPhotoUriG2_2(null);
     setUploadTags(['New Stock', 'Grade 1', 'Cured Dry']);
+    setUploadDayNumber(1);
     setUploadStep(1);
   };
 
@@ -259,6 +272,50 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
           const uri = assetToSyncUri(result.assets[0]);
           if (slot === 1) setUploadPhotoUri1(uri);
           else setUploadPhotoUri2(uri);
+        }
+      }
+    } catch {
+      Alert.alert('Error', 'Could not open device photo picker.');
+    }
+  };
+
+  // Image Picker for Editing Existing Product Photos
+  const handlePickEditPhoto = async (slot: 1 | 2, mode: 'gallery' | 'camera') => {
+    try {
+      if (mode === 'camera') {
+        const permission = await ImagePicker.requestCameraPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert('Permission Denied', 'Camera access is required to take product photos.');
+          return;
+        }
+        const result = await ImagePicker.launchCameraAsync({
+          allowsEditing: true,
+          aspect: [4, 3],
+          quality: 0.45,
+          base64: true,
+        });
+        if (!result.canceled && result.assets && result.assets.length > 0) {
+          const uri = assetToSyncUri(result.assets[0]);
+          if (slot === 1) setEditProdPhoto1(uri);
+          else setEditProdPhoto2(uri);
+        }
+      } else {
+        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert('Permission Denied', 'Gallery access is needed to select product photos from your device.');
+          return;
+        }
+        const result = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ['images'],
+          allowsEditing: true,
+          aspect: [4, 3],
+          quality: 0.45,
+          base64: true,
+        });
+        if (!result.canceled && result.assets && result.assets.length > 0) {
+          const uri = assetToSyncUri(result.assets[0]);
+          if (slot === 1) setEditProdPhoto1(uri);
+          else setEditProdPhoto2(uri);
         }
       }
     } catch {
@@ -378,23 +435,12 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
       Alert.alert('Invalid Weight', 'Please enter a valid package weight in KGs (number/float, e.g. 50, 80, 100).');
       return;
     }
-    const available = Math.max(1, Math.floor(parseInt(uploadAvailableBags, 10)) || 1);
-
-    const defaultFallbacks = [
-      'https://images.unsplash.com/photo-1618512496248-a07fe83aa8cb?w=600&auto=format&fit=crop&q=80',
-      'https://images.unsplash.com/photo-1580201092675-a0a6a6cafbb1?w=600&auto=format&fit=crop&q=80',
-      'https://images.unsplash.com/photo-1508747703725-719777637510?w=600&auto=format&fit=crop&q=80',
-    ];
+    const parsedG1 = parseFloat(uploadAvailableBags);
+    const available = !isNaN(parsedG1) && parsedG1 > 0 ? Math.round(parsedG1 * 100) / 100 : 1;
 
     const photos: string[] = [];
     if (uploadPhotoUri1) photos.push(uploadPhotoUri1);
     if (uploadPhotoUri2) photos.push(uploadPhotoUri2);
-    if (photos.length === 0) {
-      photos.push(defaultFallbacks[0]);
-      photos.push(defaultFallbacks[1]);
-    } else if (photos.length === 1) {
-      photos.push(defaultFallbacks[1]);
-    }
 
     const photosG2: string[] = [];
     if (uploadPhotoUriG2_1) photosG2.push(uploadPhotoUriG2_1);
@@ -406,7 +452,8 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     const minPriceG1 = Math.max(0, parseFloat(uploadMinPrice) || Math.round(price * 0.9));
     const priceG2 = hasGrade2Stock ? Math.max(0, parseFloat(uploadPriceGrade2) || 0) : 0;
     const minPriceG2 = hasGrade2Stock ? Math.max(0, parseFloat(uploadMinPriceGrade2) || Math.round(priceG2 * 0.9)) : 0;
-    const stockG2 = hasGrade2Stock ? Math.max(0, Math.floor(parseInt(uploadStockGrade2, 10)) || 0) : 0;
+    const parsedG2 = parseFloat(uploadStockGrade2);
+    const stockG2 = hasGrade2Stock && !isNaN(parsedG2) && parsedG2 > 0 ? Math.round(parsedG2 * 100) / 100 : 0;
     const savedTitle = uploadTitle.trim();
 
     savingProductLockRef.current = true;
@@ -431,6 +478,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
         photoUrls: photos,
         description: uploadDescription.trim() || `Cured onions in ${finalPackaging} (${weight} kg).`,
         tags: uploadTags.length > 0 ? uploadTags : ['New Stock', 'Grade 1', 'Cured Dry'],
+        dayNumber: uploadDayNumber,
       });
 
       // Reset Form
@@ -522,6 +570,8 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     setEditProdPrice(String(prod.pricePerBag));
     setEditProdMinPrice(String(prod.minPrice ?? prod.pricePerBag));
     setEditProdDescription(prod.description || '');
+    setEditProdPhoto1(prod.photoUrls?.[0] || prod.photoUrl || null);
+    setEditProdPhoto2(prod.photoUrls?.[1] || null);
   };
 
   const handleSaveProductEdit = async (prod: BatchProduct) => {
@@ -532,6 +582,9 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
       Alert.alert('Invalid Fields', 'Please enter a valid title, weight (kg), and selling price.');
       return;
     }
+    const editPhotos: string[] = [];
+    if (editProdPhoto1) editPhotos.push(editProdPhoto1);
+    if (editProdPhoto2) editPhotos.push(editProdPhoto2);
     try {
       await updateBatchProduct(prod.id, {
         title: editProdTitle.trim(),
@@ -540,6 +593,8 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
         pricePerBag: p,
         minPrice: isNaN(mp) || mp <= 0 ? p : mp,
         description: editProdDescription.trim(),
+        photoUrl: editPhotos[0] ?? null,
+        photoUrls: editPhotos,
       });
       if (prod.grade === 'GRADE_1') {
         await updateBatchPricing({
@@ -600,47 +655,56 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     setAdvertPreviewProduct(prod);
   };
 
-  const executePushAdvert = async (prod: BatchProduct) => {
-    const pricePerKg = Math.round(prod.pricePerBag / (prod.weightKg || 1));
+  const executeShareAdvertText = async (prod: BatchProduct) => {
     const cleanTitle = prod.title.replace(/\s*\(Grade\s*[12]\)\s*$/i, '').trim();
     const gradeLabel = prod.grade === 'GRADE_1' ? 'GRADE 1' : 'GRADE 2';
-    const activePhoto = (prod.photoUrls && prod.photoUrls[0]) || prod.photoUrl;
-    const msg =
-      `🔥 *FRESH ONION STOCK — ORDER NOW!* 🔥\n\n` +
-      `🧅 *${cleanTitle}* (${gradeLabel})\n` +
-      `📦 Package: ${prod.weightKg}kg Net (${prod.packaging})\n` +
-      `💰 Whole Package Price: *Ksh ${prod.pricePerBag.toLocaleString()}* (Ksh ${pricePerKg}/kg)\n` +
-      `📊 Units Left: *${prod.availableBags} nets available*\n` +
-      `📍 Origin: ${prod.origin} • Truck: ${currentBatch?.truckPlate || 'Wakulima'}\n\n` +
-      `👉 *TAP TO RESERVE YOUR NETS TODAY AT WAKULIMA MARKET!* Limited stock — first come, first served!`;
-
+    const msg = buildProductShareText({
+      title: prod.title,
+      grade: prod.grade,
+      weightKg: prod.weightKg,
+      packaging: prod.packaging,
+      pricePerBag: prod.pricePerBag,
+      origin: prod.origin,
+      description: prod.description,
+      acceptedPaymentModes,
+      pochiPhoneNumber,
+    });
     try {
-      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && 'share' in navigator && activePhoto) {
-        try {
-          const resp = await fetch(activePhoto);
-          const blob = await resp.blob();
-          const file = new File([blob], `${cleanTitle.replace(/\s+/g, '-').toLowerCase()}-advert.jpg`, {
-            type: blob.type || 'image/jpeg',
-          });
-          if ('canShare' in navigator && navigator.canShare({ files: [file] })) {
-            await navigator.share({
-              files: [file],
-              title: `${cleanTitle} (${gradeLabel}) - Wholesale Offer`,
-              text: msg,
-            });
-            return;
-          }
-        } catch {
-          // Fall through to standard Share.share
-        }
-      }
       await Share.share({
         message: msg,
-        url: activePhoto,
-        title: `${cleanTitle} (${gradeLabel}) - Wakulima Wholesale`,
+        title: `${cleanTitle} (${gradeLabel}) - The Gem`,
       });
     } catch {
       Alert.alert('Share Error', 'Could not open share dialogue.');
+    }
+  };
+
+  const executeShareAdvertImage = async (prod: BatchProduct) => {
+    if (isSharingCard) return;
+    const cleanTitle = prod.title.replace(/\s*\(Grade\s*[12]\)\s*$/i, '').trim();
+    const gradeLabel = prod.grade === 'GRADE_1' ? 'GRADE 1' : 'GRADE 2';
+    const fallbackText = buildProductShareText({
+      title: prod.title,
+      grade: prod.grade,
+      weightKg: prod.weightKg,
+      packaging: prod.packaging,
+      pricePerBag: prod.pricePerBag,
+      origin: prod.origin,
+      description: prod.description,
+      acceptedPaymentModes,
+      pochiPhoneNumber,
+    });
+    setIsSharingCard(true);
+    try {
+      await shareCardScreenshot(
+        advertCardCaptureRef,
+        fallbackText,
+        `${cleanTitle} (${gradeLabel}) - The Gem`
+      );
+    } catch {
+      Alert.alert('Share Error', 'Could not capture or share product card.');
+    } finally {
+      setIsSharingCard(false);
     }
   };
 
@@ -1150,6 +1214,34 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                   </View>
                 </View>
 
+                {/* Vehicle Stay Day Selector */}
+                <View style={styles.formGroup}>
+                  <Text style={[styles.fieldLabel, isDarkMode && styles.textWhite]}>Vehicle Stay Day:</Text>
+                  <View style={styles.pkgChipRow}>
+                    {[1, 2, 3, 4].map((d) => (
+                      <TouchableOpacity
+                        key={d}
+                        style={[
+                          styles.pkgChip,
+                          isDarkMode && styles.pkgChipDark,
+                          uploadDayNumber === d && styles.pkgChipActive,
+                        ]}
+                        onPress={() => setUploadDayNumber(d)}
+                      >
+                        <Text
+                          style={[
+                            styles.pkgChipText,
+                            isDarkMode && { color: '#CFE9EC' },
+                            uploadDayNumber === d && styles.pkgChipTextActive,
+                          ]}
+                        >
+                          Day {d}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
+
                 {/* Grade 1 Pricing & Stock Section */}
                 <View style={[styles.gradeSectionCard, isDarkMode && styles.gradeSectionCardDark]}>
                   <View style={styles.gradeSectionHeader}>
@@ -1190,10 +1282,10 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                       <Text style={[styles.fieldLabel, isDarkMode && styles.textWhite]}>Opening Units:</Text>
                       <TextInput
                         style={[styles.input, isDarkMode && styles.inputDark]}
-                        keyboardType="number-pad"
+                        keyboardType="decimal-pad"
                         value={uploadAvailableBags}
                         onChangeText={setUploadAvailableBags}
-                        placeholder="350"
+                        placeholder="e.g. 187.5"
                         placeholderTextColor="#94A3B8"
                       />
                     </View>
@@ -1252,10 +1344,10 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                           <Text style={[styles.fieldLabel, isDarkMode && styles.textWhite]}>G2 Units:</Text>
                           <TextInput
                             style={[styles.input, isDarkMode && styles.inputDark]}
-                            keyboardType="number-pad"
+                            keyboardType="decimal-pad"
                             value={uploadStockGrade2}
                             onChangeText={setUploadStockGrade2}
-                            placeholder="20"
+                            placeholder="e.g. 18.5"
                             placeholderTextColor="#94A3B8"
                           />
                         </View>
@@ -1502,29 +1594,48 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                 const selectedGrade = cardGradeSelection[batchId] ?? (g1 ? 'GRADE_1' : 'GRADE_2');
                 const prod = (selectedGrade === 'GRADE_2' ? g2 : g1) ?? g1 ?? g2!;
                 const pricePerKg = Math.round(prod.pricePerBag / (prod.weightKg || 1));
-                const photos = (prod.photoUrls && prod.photoUrls.length > 0) ? prod.photoUrls : [prod.photoUrl];
-                const activePhotoIdx = cardPhotoIndexes[prod.id] || 0;
-                const activePhoto = photos[activePhotoIdx] || prod.photoUrl;
+                const photos = ((prod.photoUrls && prod.photoUrls.length > 0) ? prod.photoUrls : [prod.photoUrl]).filter(Boolean);
+                const activePhotoIdx = Math.min(cardPhotoIndexes[prod.id] || 0, Math.max(0, photos.length - 1));
+                const activePhoto = photos[activePhotoIdx] || '';
 
                 return (
                   <View key={batchId} style={[styles.productCard, isDarkMode && styles.productCardDark]}>
                     {/* Multi-View Image with Badges, Grade Switch & View Switcher */}
                     <View style={styles.cardImageWrapper}>
-                      <TouchableOpacity
-                        activeOpacity={0.9}
-                        onPress={() =>
-                          setLightboxState({
-                            visible: true,
-                            images: photos.map((uri, i) => ({
-                              uri,
-                              label: `${prod.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2'} • View ${i + 1}`,
-                            })),
-                            initialIndex: activePhotoIdx,
-                          })
-                        }
-                      >
-                        <Image source={{ uri: activePhoto }} style={styles.cardImage} resizeMode="cover" />
-                      </TouchableOpacity>
+                      {activePhoto ? (
+                        <TouchableOpacity
+                          activeOpacity={0.9}
+                          onPress={() =>
+                            setLightboxState({
+                              visible: true,
+                              images: photos.map((uri, i) => ({
+                                uri,
+                                label: `${prod.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2'} • View ${i + 1}`,
+                              })),
+                              initialIndex: activePhotoIdx,
+                            })
+                          }
+                        >
+                          <Image source={{ uri: activePhoto }} style={styles.cardImage} resizeMode="cover" />
+                        </TouchableOpacity>
+                      ) : (
+                        <View
+                          style={[
+                            styles.cardImage,
+                            {
+                              backgroundColor: isDarkMode ? '#144449' : '#F1F5F9',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 4,
+                            },
+                          ]}
+                        >
+                          <Ionicons name="camera-outline" size={28} color={isDarkMode ? '#7AB5BC' : '#94A3B8'} />
+                          <Text style={{ fontSize: 11, fontWeight: '700', color: isDarkMode ? '#9AC7CC' : '#64748B' }}>
+                            No photo added
+                          </Text>
+                        </View>
+                      )}
                       
                       {/* Top Badges */}
                       <View style={styles.cardImageBadges}>
@@ -1767,6 +1878,76 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                             </View>
                           </View>
                           <View style={styles.formGroup}>
+                            <Text style={[styles.fieldLabel, isDarkMode && styles.textWhite]}>Product Photos:</Text>
+                            <View style={styles.photoSlotsRow}>
+                              <View style={styles.photoSlotContainer}>
+                                <Text style={styles.slotLabel}>View 1</Text>
+                                {editProdPhoto1 ? (
+                                  <View style={styles.slotPreviewWrapper}>
+                                    <Image source={{ uri: editProdPhoto1 }} style={styles.slotPreviewImg} resizeMode="cover" />
+                                    <TouchableOpacity
+                                      style={styles.slotDeleteBtn}
+                                      onPress={() => setEditProdPhoto1(null)}
+                                    >
+                                      <Ionicons name="trash" size={12} color="#FFFFFF" />
+                                    </TouchableOpacity>
+                                  </View>
+                                ) : (
+                                  <View style={styles.slotEmptyBox}>
+                                    <Ionicons name="image-outline" size={22} color="#94A3B8" />
+                                    <View style={styles.slotBtnRow}>
+                                      <TouchableOpacity
+                                        style={styles.slotActionBtn}
+                                        onPress={() => handlePickEditPhoto(1, 'gallery')}
+                                      >
+                                        <Text style={styles.slotActionBtnText}>Gallery</Text>
+                                      </TouchableOpacity>
+                                      <TouchableOpacity
+                                        style={styles.slotActionBtn}
+                                        onPress={() => handlePickEditPhoto(1, 'camera')}
+                                      >
+                                        <Text style={styles.slotActionBtnText}>Camera</Text>
+                                      </TouchableOpacity>
+                                    </View>
+                                  </View>
+                                )}
+                              </View>
+                              <View style={styles.photoSlotContainer}>
+                                <Text style={styles.slotLabel}>View 2</Text>
+                                {editProdPhoto2 ? (
+                                  <View style={styles.slotPreviewWrapper}>
+                                    <Image source={{ uri: editProdPhoto2 }} style={styles.slotPreviewImg} resizeMode="cover" />
+                                    <TouchableOpacity
+                                      style={styles.slotDeleteBtn}
+                                      onPress={() => setEditProdPhoto2(null)}
+                                    >
+                                      <Ionicons name="trash" size={12} color="#FFFFFF" />
+                                    </TouchableOpacity>
+                                  </View>
+                                ) : (
+                                  <View style={styles.slotEmptyBox}>
+                                    <Ionicons name="camera-outline" size={22} color="#94A3B8" />
+                                    <View style={styles.slotBtnRow}>
+                                      <TouchableOpacity
+                                        style={styles.slotActionBtn}
+                                        onPress={() => handlePickEditPhoto(2, 'gallery')}
+                                      >
+                                        <Text style={styles.slotActionBtnText}>Gallery</Text>
+                                      </TouchableOpacity>
+                                      <TouchableOpacity
+                                        style={styles.slotActionBtn}
+                                        onPress={() => handlePickEditPhoto(2, 'camera')}
+                                      >
+                                        <Text style={styles.slotActionBtnText}>Camera</Text>
+                                      </TouchableOpacity>
+                                    </View>
+                                  </View>
+                                )}
+                              </View>
+                            </View>
+                          </View>
+
+                          <View style={styles.formGroup}>
                             <Text style={[styles.fieldLabel, isDarkMode && styles.textWhite]}>Description:</Text>
                             <TextInput
                               style={[styles.input, styles.textArea, isDarkMode && styles.inputDark]}
@@ -1903,6 +2084,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
           const apPhoto = (ap.photoUrls && ap.photoUrls[0]) || ap.photoUrl;
           const apTitle = ap.title.replace(/\s*\(Grade\s*[12]\)\s*$/i, '').trim();
           const apPricePerKg = Math.round(ap.pricePerBag / (ap.weightKg || 1));
+          const apPaymentLabel = formatPaymentModesLabel(acceptedPaymentModes, pochiPhoneNumber);
           return (
             <View style={styles.advertModalBackdrop}>
               <View style={[styles.advertPreviewCard, isDarkMode && styles.advertPreviewCardDark]}>
@@ -1916,55 +2098,113 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                   </TouchableOpacity>
                 </View>
 
-                <View style={styles.advertImageWrap}>
-                  <Image source={{ uri: apPhoto }} style={styles.advertImage} resizeMode="cover" />
-                  <View style={styles.advertImageOverlayTop}>
-                    <View style={[styles.gradeBadge, ap.grade === 'GRADE_1' ? styles.grade1Badge : styles.grade2Badge]}>
-                      <Text style={styles.gradeBadgeText}>
-                        {ap.grade === 'GRADE_1' ? 'GRADE 1' : 'GRADE 2'}
+                <View
+                  ref={advertCardCaptureRef}
+                  collapsable={false}
+                  style={{ backgroundColor: isDarkMode ? '#1B4F55' : '#FFFFFF' }}
+                >
+                  <View style={styles.advertImageWrap}>
+                    {apPhoto ? (
+                      <Image source={{ uri: apPhoto }} style={styles.advertImage} resizeMode="cover" />
+                    ) : (
+                      <View
+                        style={[
+                          styles.advertImage,
+                          {
+                            backgroundColor: isDarkMode ? '#144449' : '#F1F5F9',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 4,
+                          },
+                        ]}
+                      >
+                        <Ionicons name="camera-outline" size={28} color={isDarkMode ? '#7AB5BC' : '#94A3B8'} />
+                        <Text style={{ fontSize: 11, fontWeight: '700', color: isDarkMode ? '#9AC7CC' : '#64748B' }}>
+                          No photo added
+                        </Text>
+                      </View>
+                    )}
+                    <View style={styles.advertImageOverlayTop}>
+                      <View style={[styles.gradeBadge, ap.grade === 'GRADE_1' ? styles.grade1Badge : styles.grade2Badge]}>
+                        <Text style={styles.gradeBadgeText}>
+                          {ap.grade === 'GRADE_1' ? 'GRADE 1' : 'GRADE 2'}
+                        </Text>
+                      </View>
+                      <View style={styles.stockBadge}>
+                        <Text style={styles.stockBadgeText}>{ap.availableBags} units left</Text>
+                      </View>
+                    </View>
+                  </View>
+
+                  <View style={styles.advertBody}>
+                    <View style={styles.cardTitleRow}>
+                      <Text style={[styles.advertTitle, isDarkMode && styles.textWhite, { flex: 1 }]}>
+                        {apTitle}
+                      </Text>
+                      <Text style={[styles.cardNetWeight, isDarkMode && { color: '#7DD3FC' }]}>
+                        {ap.weightKg}kg Net
                       </Text>
                     </View>
-                    <View style={styles.stockBadge}>
-                      <Text style={styles.stockBadgeText}>{ap.availableBags} units left</Text>
+                    <Text style={[styles.advertOriginText, isDarkMode && { color: '#CFE9EC' }]}>
+                      Origin: {ap.origin} • Truck {currentBatch?.truckPlate || 'KDL 031P'}
+                    </Text>
+                    {ap.description ? (
+                      <Text style={[styles.advertOriginText, { marginTop: 4 }, isDarkMode && { color: '#E2F5F7' }]}>
+                        {ap.description}
+                      </Text>
+                    ) : null}
+                    <View style={styles.advertPriceRow}>
+                      <Text style={[styles.advertPriceValue, isDarkMode && { color: '#FDE68A' }]}>
+                        Ksh {ap.pricePerBag.toLocaleString()}
+                      </Text>
+                      <Text style={[styles.advertPerKgText, isDarkMode && { color: '#CFE9EC' }]}>
+                        Ksh {apPricePerKg}/kg • Whole Package
+                      </Text>
+                    </View>
+                    <Text style={[styles.advertOriginText, { marginTop: 6, fontWeight: '700' }, isDarkMode && { color: '#5EEAD4' }]}>
+                      Payment: {apPaymentLabel}
+                    </Text>
+
+                    <View style={styles.advertCtaBanner}>
+                      <Ionicons name="megaphone" size={16} color="#FFFFFF" />
+                      <Text style={styles.advertCtaBannerText}>
+                        THE GEM • WAKULIMA MARKET — Fresh {ap.weightKg}kg nets available now!
+                      </Text>
                     </View>
                   </View>
                 </View>
 
-                <View style={styles.advertBody}>
-                  <View style={styles.cardTitleRow}>
-                    <Text style={[styles.advertTitle, isDarkMode && styles.textWhite, { flex: 1 }]}>
-                      {apTitle}
-                    </Text>
-                    <Text style={[styles.cardNetWeight, isDarkMode && { color: '#7DD3FC' }]}>
-                      {ap.weightKg}kg Net
-                    </Text>
-                  </View>
-                  <Text style={[styles.advertOriginText, isDarkMode && { color: '#CFE9EC' }]}>
-                    Origin: {ap.origin} • Truck {currentBatch?.truckPlate || 'Wakulima'}
-                  </Text>
-                  <View style={styles.advertPriceRow}>
-                    <Text style={[styles.advertPriceValue, isDarkMode && { color: '#FDE68A' }]}>
-                      Ksh {ap.pricePerBag.toLocaleString()}
-                    </Text>
-                    <Text style={[styles.advertPerKgText, isDarkMode && { color: '#CFE9EC' }]}>
-                      Ksh {apPricePerKg}/kg • Whole Package
-                    </Text>
-                  </View>
-
-                  <View style={styles.advertCtaBanner}>
-                    <Ionicons name="megaphone" size={16} color="#FFFFFF" />
-                    <Text style={styles.advertCtaBannerText}>
-                      FRESH STOCK AVAILABLE NOW! Order your {ap.weightKg}kg nets today — limited units left!
-                    </Text>
-                  </View>
-
+                <View style={{ paddingHorizontal: 14, paddingBottom: 14, gap: 8 }}>
                   <TouchableOpacity
-                    style={styles.advertPushBtn}
-                    onPress={() => executePushAdvert(ap)}
+                    style={[styles.advertPushBtn, { backgroundColor: '#16A34A', marginTop: 0, opacity: isSharingCard ? 0.65 : 1 }]}
+                    onPress={() => executeShareAdvertImage(ap)}
+                    disabled={isSharingCard}
                     activeOpacity={0.85}
                   >
-                    <Ionicons name="share-social" size={16} color="#FFFFFF" />
-                    <Text style={styles.advertPushBtnText}>Push Advert to Customers</Text>
+                    <Ionicons name="logo-whatsapp" size={17} color="#FFFFFF" />
+                    <Text style={styles.advertPushBtnText}>
+                      {isSharingCard ? 'Capturing Card...' : 'Share Card Image (WhatsApp)'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.advertPushBtn,
+                      {
+                        backgroundColor: 'transparent',
+                        borderWidth: 1.5,
+                        borderColor: isDarkMode ? '#7DD3FC' : '#0891B2',
+                        marginTop: 0,
+                        paddingVertical: 10,
+                      },
+                    ]}
+                    onPress={() => executeShareAdvertText(ap)}
+                    activeOpacity={0.85}
+                  >
+                    <Ionicons name="chatbubble-ellipses-outline" size={16} color={isDarkMode ? '#7DD3FC' : '#0891B2'} />
+                    <Text style={[styles.advertPushBtnText, { color: isDarkMode ? '#7DD3FC' : '#0891B2' }]}>
+                      Share Text Only
+                    </Text>
                   </TouchableOpacity>
                 </View>
               </View>

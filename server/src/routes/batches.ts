@@ -88,19 +88,19 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
         purchaseCosts: z.record(z.unknown()).optional(),
         photoUrls: z.array(z.string()).default([]),
         qualityNotes: z.string().optional(),
+        dayNumber: z.number().int().min(1).max(5).default(1),
       })
       .safeParse(request.body);
     if (!parsed.success) return sendValidationError(reply, parsed.error);
 
     const auth = request.auth!;
     const data = parsed.data;
-    if (
-      data.initialGrade1NominalGrams + data.initialGrade2NominalGrams !==
-      data.netsLoaded * data.packagingGrams
-    ) {
+    const totalGrams = data.initialGrade1NominalGrams + data.initialGrade2NominalGrams;
+    const expectedMinNets = Math.ceil(totalGrams / data.packagingGrams);
+    if (totalGrams <= 0 || expectedMinNets !== data.netsLoaded) {
       return reply.code(400).send({
         error: 'INITIAL_STOCK_MISMATCH',
-        message: 'Grade 1 + Grade 2 nominal grams must equal netsLoaded * packagingGrams',
+        message: 'Grade 1 + Grade 2 nominal grams must match netsLoaded * packagingGrams',
       });
     }
 
@@ -164,7 +164,7 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
               originSpecificLocation: data.originSpecificLocation ?? null,
               farmerSupplierNotes: data.farmerSupplierNotes ?? null,
               businessDate,
-              dayNumber: 1,
+              dayNumber: data.dayNumber,
               packagingGrams: data.packagingGrams,
               netsLoaded: data.netsLoaded,
               initialGrade1NominalGrams: data.initialGrade1NominalGrams,
@@ -422,6 +422,22 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
     return reply.send({ batch: updated });
   });
 
+  // PATCH /batches/:id/day (Master only)
+  app.patch('/batches/:id/day', { preHandler: [authenticate, requireMaster] }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z.object({ dayNumber: z.number().int().min(1).max(5) }).safeParse(request.body);
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+
+    const [updated] = await db
+      .update(truckBatches)
+      .set({ dayNumber: parsed.data.dayNumber })
+      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, request.auth!.masterId)))
+      .returning();
+    if (!updated) return reply.code(404).send({ error: 'BATCH_NOT_FOUND' });
+
+    return reply.send({ batch: updated });
+  });
+
   // PATCH /batches/:id/purchase-costs (Master only)
   app.patch(
     '/batches/:id/purchase-costs',
@@ -551,6 +567,8 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
         minPriceCents: z.number().int().positive().optional(),
         description: z.string().optional(),
         tags: z.array(z.string()).optional(),
+        photoUrl: z.string().nullable().optional(),
+        photoUrls: z.array(z.string()).optional(),
       })
       .safeParse(request.body);
     if (!parsed.success) return sendValidationError(reply, parsed.error);
@@ -561,6 +579,13 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
       .where(and(eq(batchProducts.id, id), eq(batchProducts.masterId, request.auth!.masterId)))
       .returning();
     if (!product) return reply.code(404).send({ error: 'PRODUCT_NOT_FOUND' });
+
+    if (parsed.data.photoUrls && parsed.data.photoUrls.length > 0 && product.batchId) {
+      await db
+        .update(truckBatches)
+        .set({ photoUrls: parsed.data.photoUrls })
+        .where(and(eq(truckBatches.id, product.batchId), eq(truckBatches.masterId, request.auth!.masterId)));
+    }
 
     return reply.send({ product });
   });

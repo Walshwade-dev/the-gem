@@ -167,17 +167,22 @@ export async function registerOperationsRoutes(app: FastifyInstance, deps: AppRo
           workerName: z.string().min(1),
           task: z.string().min(1),
           agreedWageCents: z.number().int().positive(),
+          isPaid: z.boolean().optional(),
+          paidVia: z.enum(['CASH', 'MPESA']).optional(),
         })
         .safeParse(request.body);
       if (!parsed.success) return sendValidationError(reply, parsed.error);
 
+      const { isPaid, paidVia, ...core } = parsed.data;
       const [laborer] = await db
         .insert(casualLaborers)
         .values({
           masterId: request.auth!.masterId,
           batchId: id,
           businessDate: getNairobiBusinessDate(),
-          ...parsed.data,
+          ...core,
+          ...(isPaid !== undefined ? { isPaid } : {}),
+          ...(paidVia !== undefined ? { paidVia } : {}),
         })
         .returning();
       return reply.code(201).send({ laborer });

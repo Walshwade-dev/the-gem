@@ -18,6 +18,7 @@ import {
   Easing,
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../constants/theme';
 import { useAppStore } from '../store/useAppStore';
 import { CasualLaborer, DailyExpense } from '../types';
@@ -48,9 +49,20 @@ export const ExpensesLaborModal: React.FC<ExpensesLaborModalProps> = ({
     expenses,
     casualLaborers,
     addCasualLaborer,
+    markLaborerPaid,
     addDailyExpense,
     isDarkMode,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      expenses: s.expenses,
+      casualLaborers: s.casualLaborers,
+      addCasualLaborer: s.addCasualLaborer,
+      markLaborerPaid: s.markLaborerPaid,
+      addDailyExpense: s.addDailyExpense,
+      isDarkMode: s.isDarkMode,
+    }))
+  );
 
   const targetBatchId = selectedBatchId || currentBatch?.id || '';
   const batchLaborers = targetBatchId
@@ -85,8 +97,9 @@ export const ExpensesLaborModal: React.FC<ExpensesLaborModalProps> = ({
   const [expAmount, setExpAmount] = useState<string>('');
   const [expPaidVia, setExpPaidVia] = useState<'CASH' | 'MPESA'>('CASH');
 
-  const handleAddWorker = () => {
-    if (!workerName.trim()) {
+  const handleAddWorker = async () => {
+    const cleanName = workerName.trim();
+    if (!cleanName) {
       Alert.alert('Worker Name Required', 'Please enter the casual laborer\'s name.');
       return;
     }
@@ -96,37 +109,49 @@ export const ExpensesLaborModal: React.FC<ExpensesLaborModalProps> = ({
       return;
     }
 
-    addCasualLaborer({
-      batchId: targetBatchId || undefined,
-      workerName: workerName.trim(),
-      task: workerTask,
-      agreedWage: wage,
-      isPaid: true,
-      paidVia: laborPaidVia
-    });
-
-    Alert.alert('Worker Added', `${workerName} registered for ${workerTask} @ Ksh ${wage} (${laborPaidVia}).`);
     setWorkerName('');
+    try {
+      await addCasualLaborer({
+        batchId: targetBatchId || undefined,
+        workerName: cleanName,
+        task: workerTask,
+        agreedWage: wage,
+        isPaid: true,
+        paidVia: laborPaidVia
+      });
+
+      Alert.alert('Worker Added', `${cleanName} registered for ${workerTask} @ Ksh ${wage.toLocaleString()} (${laborPaidVia}).`);
+    } catch (err) {
+      setWorkerName(cleanName);
+      Alert.alert('Save Failed', err instanceof Error ? err.message : 'Unable to register casual worker.');
+    }
   };
 
-  const handleAddExpense = () => {
+  const handleAddExpense = async () => {
     const amount = parseFloat(expAmount) || 0;
-    if (amount <= 0 || !expDesc.trim()) {
+    const cleanDesc = expDesc.trim();
+    if (amount <= 0 || !cleanDesc) {
       Alert.alert('Invalid Expense', 'Please enter description and amount.');
       return;
     }
 
-    addDailyExpense({
-      batchId: targetBatchId || undefined,
-      category: expCategory,
-      description: expDesc.trim(),
-      amount,
-      paidVia: expPaidVia
-    });
-
-    Alert.alert('Expense Recorded', `Ksh ${amount} recorded under ${expCategory}.`);
     setExpDesc('');
     setExpAmount('');
+    try {
+      await addDailyExpense({
+        batchId: targetBatchId || undefined,
+        category: expCategory,
+        description: cleanDesc,
+        amount,
+        paidVia: expPaidVia
+      });
+
+      Alert.alert('Expense Recorded', `Ksh ${amount.toLocaleString()} recorded under ${expCategory}.`);
+    } catch (err) {
+      setExpDesc(cleanDesc);
+      setExpAmount(String(amount));
+      Alert.alert('Save Failed', err instanceof Error ? err.message : 'Unable to record expense.');
+    }
   };
 
   const isNccExp = (e: DailyExpense) => {
@@ -276,6 +301,12 @@ export const ExpensesLaborModal: React.FC<ExpensesLaborModalProps> = ({
                       value={workerWage}
                       onChangeText={setWorkerWage}
                     />
+                    <TouchableOpacity
+                      style={[styles.payModeToggle, laborPaidVia === 'CASH' ? styles.payModeCash : styles.payModeMpesa]}
+                      onPress={() => setLaborPaidVia((prev) => (prev === 'CASH' ? 'MPESA' : 'CASH'))}
+                    >
+                      <Text style={styles.textWhite}>{laborPaidVia}</Text>
+                    </TouchableOpacity>
                   </View>
 
                   {/* Task Selector */}
@@ -335,11 +366,23 @@ export const ExpensesLaborModal: React.FC<ExpensesLaborModalProps> = ({
                         <Text style={[styles.wageText, isDarkMode && { color: '#6EE7B7' }]}>
                           Ksh {worker.agreedWage.toLocaleString()}
                         </Text>
-                        <View style={[styles.paidTag, worker.isPaid ? styles.paidTagYes : styles.paidTagNo]}>
-                          <Text style={styles.paidTagText}>
-                            {worker.isPaid ? `PAID (${worker.paidVia})` : 'UNPAID'}
-                          </Text>
-                        </View>
+                        {worker.isPaid ? (
+                          <View style={[styles.paidTag, styles.paidTagYes]}>
+                            <Text style={styles.paidTagText}>
+                              PAID ({worker.paidVia || 'CASH'})
+                            </Text>
+                          </View>
+                        ) : (
+                          <TouchableOpacity
+                            style={[styles.paidTag, styles.paidTagNo]}
+                            onPress={() => void markLaborerPaid(worker.id, laborPaidVia)}
+                            activeOpacity={0.8}
+                          >
+                            <Text style={[styles.paidTagText, { color: '#991B1B' }]}>
+                              MARK PAID
+                            </Text>
+                          </TouchableOpacity>
+                        )}
                       </View>
                     </View>
                   ))

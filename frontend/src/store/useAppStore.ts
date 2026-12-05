@@ -42,12 +42,23 @@ export interface AppState {
   pochiPhoneNumber: string;
   masterPhoneNumber: string;
   uiTextScale: number;
+  lastIncomingMpesaSms: {
+    code?: string;
+    buyerName?: string;
+    buyerPhone?: string;
+    amountKsh?: number;
+    rawBody: string;
+    sender?: string;
+    receivedAt: number;
+  } | null;
   sentCreditReminderKeys: Record<string, string>;
   setSimSmsGatewayEnabled: (enabled: boolean) => void;
   setSelectedSimSubId: (subId: number | null) => void;
   setPochiPhoneNumber: (phone: string) => void;
   setMasterPhoneNumber: (phone: string) => void;
   setUiTextScale: (scale: number) => void;
+  setLastIncomingMpesaSms: (sms: AppState['lastIncomingMpesaSms']) => void;
+  clearLastIncomingMpesaSms: () => void;
   markCreditReminderSent: (recordId: string, ymd: string) => void;
   incrementSimSmsSent: () => void;
 
@@ -181,6 +192,8 @@ export interface AppState {
       pricePerBag?: number;
       minPrice?: number;
       description?: string;
+      photoUrl?: string | null;
+      photoUrls?: string[];
     }
   ) => Promise<void>;
   updateBatchPricing: (params: {
@@ -208,6 +221,7 @@ export interface AppState {
     photoUrls?: string[];
     description?: string;
     tags?: string[];
+    dayNumber?: number;
   }) => Promise<void>;
 
   // Seller Delegation
@@ -378,6 +392,7 @@ export const useAppStore = create<AppState>()(
       pochiPhoneNumber: '0115148000',
       masterPhoneNumber: '',
       uiTextScale: 1,
+      lastIncomingMpesaSms: null,
       sentCreditReminderKeys: {},
       setSimSmsGatewayEnabled: (enabled) => set({ simSmsGatewayEnabled: enabled }),
       setSelectedSimSubId: (subId) => set({ selectedSimSubId: subId }),
@@ -385,6 +400,8 @@ export const useAppStore = create<AppState>()(
       setMasterPhoneNumber: (phone) => set({ masterPhoneNumber: phone }),
       setUiTextScale: (scale) =>
         set({ uiTextScale: Math.min(1.4, Math.max(0.85, Math.round(scale * 100) / 100)) }),
+      setLastIncomingMpesaSms: (sms) => set({ lastIncomingMpesaSms: sms }),
+      clearLastIncomingMpesaSms: () => set({ lastIncomingMpesaSms: null }),
       markCreditReminderSent: (recordId, ymd) =>
         set((s) => ({
           sentCreditReminderKeys: { ...s.sentCreditReminderKeys, [recordId]: ymd },
@@ -458,7 +475,6 @@ export const useAppStore = create<AppState>()(
         return async () => {
           if (inFlightSync) return inFlightSync;
           inFlightSync = (async () => {
-            set({ isSyncing: true, lastSyncError: undefined });
             try {
               const payload = await apiFetch<BackendSyncPayload>('/sync');
               const mapped = mapSyncPayloadToStore(payload);
@@ -739,8 +755,34 @@ export const useAppStore = create<AppState>()(
         await get().syncFromServer();
       },
 
-      setBatchDay: () => {
-        // Server cron manages dayNumber; kept as no-op for UI compatibility
+      setBatchDay: (dayNumber) => {
+        const clamped = Math.min(5, Math.max(1, Math.round(dayNumber)));
+        const batch = get().currentBatch;
+        if (!batch) return;
+        const prevDay = batch.dayNumber;
+        set((s) => ({
+          currentBatch:
+            s.currentBatch?.id === batch.id
+              ? { ...s.currentBatch, dayNumber: clamped }
+              : s.currentBatch,
+          historicalBatches: s.historicalBatches.map((b) =>
+            b.id === batch.id ? { ...b, dayNumber: clamped } : b
+          ),
+        }));
+        void apiFetch(`/batches/${batch.id}/day`, {
+          method: 'PATCH',
+          body: { dayNumber: clamped },
+        }).catch(() => {
+          set((s) => ({
+            currentBatch:
+              s.currentBatch?.id === batch.id
+                ? { ...s.currentBatch, dayNumber: prevDay }
+                : s.currentBatch,
+            historicalBatches: s.historicalBatches.map((b) =>
+              b.id === batch.id ? { ...b, dayNumber: prevDay } : b
+            ),
+          }));
+        });
       },
 
       selectActiveBatch: (batchId) => {
@@ -888,6 +930,8 @@ export const useAppStore = create<AppState>()(
             priceCents: params.pricePerBag ? Math.round(params.pricePerBag * 100) : undefined,
             minPriceCents: params.minPrice ? Math.round(params.minPrice * 100) : undefined,
             description: params.description,
+            ...(params.photoUrl !== undefined ? { photoUrl: params.photoUrl } : {}),
+            ...(params.photoUrls !== undefined ? { photoUrls: params.photoUrls } : {}),
           },
         });
         await get().syncFromServer();
@@ -920,7 +964,7 @@ export const useAppStore = create<AppState>()(
         const pkgGrams = Math.round((params.packagingKg || 20) * 1000);
         const g1Grams = Math.round(params.stockGrade1 * pkgGrams);
         const g2Grams = Math.round((params.stockGrade2 ?? 0) * pkgGrams);
-        const netsLoaded = Math.round(params.stockGrade1 + (params.stockGrade2 ?? 0));
+        const netsLoaded = Math.max(1, Math.ceil(params.stockGrade1 + (params.stockGrade2 ?? 0)));
 
         const res = await apiFetch<{ batch: { id: string } }>('/batches', {
           method: 'POST',
@@ -942,6 +986,7 @@ export const useAppStore = create<AppState>()(
               : undefined,
             photoUrls: params.photoUrls ?? [],
             qualityNotes: params.description,
+            ...(params.dayNumber ? { dayNumber: params.dayNumber } : {}),
           },
         });
 
@@ -1072,8 +1117,24 @@ export const useAppStore = create<AppState>()(
       toggleNccCessPayment: async () => {
         const batch = get().currentBatch;
         if (!batch) return;
-        await apiFetch(`/batches/${batch.id}/ncc-paid`, { method: 'POST', body: {} });
-        await get().syncFromServer();
+        const prevPaid = Boolean(batch.isNccCessPaid);
+        set((s) => ({
+          currentBatch:
+            s.currentBatch?.id === batch.id
+              ? { ...s.currentBatch, isNccCessPaid: !prevPaid }
+              : s.currentBatch,
+        }));
+        try {
+          await apiFetch(`/batches/${batch.id}/ncc-paid`, { method: 'POST', body: {} });
+        } catch (err) {
+          set((s) => ({
+            currentBatch:
+              s.currentBatch?.id === batch.id
+                ? { ...s.currentBatch, isNccCessPaid: prevPaid }
+                : s.currentBatch,
+          }));
+          throw err;
+        }
       },
 
       toggleExpensePaid: async (categoryOrId) => {
@@ -1081,8 +1142,22 @@ export const useAppStore = create<AppState>()(
           (e) => e.id === categoryOrId || e.category === categoryOrId
         );
         if (!exp) return;
-        await apiFetch(`/expenses/${exp.id}/toggle-paid`, { method: 'POST', body: {} });
-        await get().syncFromServer();
+        const prevPaid = Boolean(exp.isPaid);
+        set((s) => ({
+          expenses: s.expenses.map((e) =>
+            e.id === exp.id ? { ...e, isPaid: !prevPaid } : e
+          ),
+        }));
+        try {
+          await apiFetch(`/expenses/${exp.id}/toggle-paid`, { method: 'POST', body: {} });
+        } catch (err) {
+          set((s) => ({
+            expenses: s.expenses.map((e) =>
+              e.id === exp.id ? { ...e, isPaid: prevPaid } : e
+            ),
+          }));
+          throw err;
+        }
       },
 
       recordSale: async (params) => {
@@ -1182,40 +1257,109 @@ export const useAppStore = create<AppState>()(
         const cat =
           state.expenseCategories.find((c) => c.code === code) ?? state.expenseCategories[0];
         if (!cat) return;
-        await apiFetch(`/batches/${batchId}/expenses`, {
-          method: 'POST',
-          body: {
-            categoryId: cat.id,
-            description: params.description,
-            amountCents: Math.round(params.amount * 100),
-            paidVia: params.paidVia,
-            receiptRef: params.receiptRef,
-            isPaid: true,
-          },
-        });
-        await get().syncFromServer();
+        const tempId = `temp-exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const optimisticExpense: DailyExpense = {
+          id: tempId,
+          batchId,
+          date: new Date().toISOString().slice(0, 10),
+          category: params.category,
+          description: params.description,
+          amount: params.amount,
+          paidVia: params.paidVia,
+          receiptRef: params.receiptRef,
+          isPaid: true,
+        };
+        set((s) => ({ expenses: [optimisticExpense, ...s.expenses] }));
+        try {
+          const created = await apiFetch<{ expense?: { id: string } }>(`/batches/${batchId}/expenses`, {
+            method: 'POST',
+            body: {
+              categoryId: cat.id,
+              description: params.description,
+              amountCents: Math.round(params.amount * 100),
+              paidVia: params.paidVia,
+              receiptRef: params.receiptRef,
+              isPaid: true,
+            },
+          });
+          if (created?.expense?.id) {
+            set((s) => ({
+              expenses: s.expenses.map((e) =>
+                e.id === tempId ? { ...e, id: created.expense!.id } : e
+              ),
+            }));
+          }
+        } catch (err) {
+          set((s) => ({
+            expenses: s.expenses.filter((e) => e.id !== tempId),
+          }));
+          throw err;
+        }
       },
 
       addCasualLaborer: async (params) => {
         const batchId = params.batchId || get().currentBatch?.id;
         if (!batchId) return;
-        await apiFetch(`/batches/${batchId}/laborers`, {
-          method: 'POST',
-          body: {
-            workerName: params.workerName,
-            task: params.task,
-            agreedWageCents: Math.round(params.agreedWage * 100),
-          },
-        });
-        await get().syncFromServer();
+        const tempId = `temp-labor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const paidVia = params.paidVia ?? 'CASH';
+        const optimisticWorker: CasualLaborer = {
+          id: tempId,
+          batchId,
+          date: new Date().toISOString().slice(0, 10),
+          workerName: params.workerName,
+          task: params.task,
+          agreedWage: params.agreedWage,
+          isPaid: params.isPaid,
+          paidVia: params.isPaid ? paidVia : undefined,
+        };
+        set((s) => ({ casualLaborers: [optimisticWorker, ...s.casualLaborers] }));
+        try {
+          const created = await apiFetch<{ laborer?: { id: string } }>(`/batches/${batchId}/laborers`, {
+            method: 'POST',
+            body: {
+              workerName: params.workerName,
+              task: params.task,
+              agreedWageCents: Math.round(params.agreedWage * 100),
+              ...(params.isPaid ? { isPaid: true, paidVia } : {}),
+            },
+          });
+          if (params.isPaid && created?.laborer?.id) {
+            await apiFetch(`/laborers/${created.laborer.id}/pay`, {
+              method: 'POST',
+              body: { paidVia },
+            });
+          }
+          if (created?.laborer?.id) {
+            set((s) => ({
+              casualLaborers: s.casualLaborers.map((l) =>
+                l.id === tempId ? { ...l, id: created.laborer!.id } : l
+              ),
+            }));
+          }
+        } catch (err) {
+          set((s) => ({
+            casualLaborers: s.casualLaborers.filter((l) => l.id !== tempId),
+          }));
+          throw err;
+        }
       },
 
       markLaborerPaid: async (laborerId, paidVia) => {
-        await apiFetch(`/laborers/${laborerId}/pay`, {
-          method: 'POST',
-          body: { paidVia },
-        });
-        await get().syncFromServer();
+        const prevLaborers = get().casualLaborers;
+        set((s) => ({
+          casualLaborers: s.casualLaborers.map((l) =>
+            l.id === laborerId ? { ...l, isPaid: true, paidVia } : l
+          ),
+        }));
+        try {
+          await apiFetch(`/laborers/${laborerId}/pay`, {
+            method: 'POST',
+            body: { paidVia },
+          });
+        } catch (err) {
+          set({ casualLaborers: prevLaborers });
+          throw err;
+        }
       },
 
       performCobReconciliation: async (params) => {

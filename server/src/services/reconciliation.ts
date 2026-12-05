@@ -1,6 +1,7 @@
 import { and, desc, eq, gte, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 import { AppDb } from '../db/pool.js';
 import {
+  casualLaborers,
   dailyExpenses,
   dailyReconciliations,
   masters,
@@ -244,6 +245,24 @@ export async function computeReconciliationPreview(
   for (const e of scopeExpenses) {
     if (e.paidVia === 'CASH') cashExpensesCents += e.amountCents;
     else if (e.paidVia === 'MPESA') mpesaExpensesCents += e.amountCents;
+  }
+
+  if (!assignmentId) {
+    const paidLaborers = await db
+      .select()
+      .from(casualLaborers)
+      .where(
+        and(
+          eq(casualLaborers.masterId, masterId),
+          eq(casualLaborers.batchId, batchId),
+          eq(casualLaborers.businessDate, businessDate),
+          eq(casualLaborers.isPaid, true)
+        )
+      );
+    for (const l of paidLaborers) {
+      if (l.paidVia === 'MPESA') mpesaExpensesCents += l.agreedWageCents;
+      else cashExpensesCents += l.agreedWageCents;
+    }
   }
 
   // Shrinkage check on weigh samples (never mutates nominal stock)

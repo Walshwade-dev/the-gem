@@ -28,6 +28,7 @@ import { useAppStore } from '../store/useAppStore';
 import { MARKET_CONFIG } from '../constants/config';
 import { apiFetch, getApiBaseUrl } from '../services/api';
 import { normalizeKenyaE164, sendDirectSimSms } from '../hooks/useSimSmsGateway';
+import { parseMpesaSmsText } from '../utils/mpesaSmsParser';
 import {
   buildCreditAgreementSms,
   buildPochiPaymentSms,
@@ -51,6 +52,8 @@ export const SalesLogger: React.FC = () => {
     selectedSimSubId,
     simSmsGatewayEnabled,
     incrementSimSmsSent,
+    lastIncomingMpesaSms,
+    clearLastIncomingMpesaSms,
   } = useAppStore(
     useShallow((s) => ({
       currentBatch: s.currentBatch,
@@ -68,6 +71,8 @@ export const SalesLogger: React.FC = () => {
       selectedSimSubId: s.selectedSimSubId,
       simSmsGatewayEnabled: s.simSmsGatewayEnabled,
       incrementSimSmsSent: s.incrementSimSmsSent,
+      lastIncomingMpesaSms: s.lastIncomingMpesaSms,
+      clearLastIncomingMpesaSms: s.clearLastIncomingMpesaSms,
     }))
   );
 
@@ -313,20 +318,17 @@ export const SalesLogger: React.FC = () => {
   };
 
   const parseMpesaSms = (raw: string) => {
-    const text = raw.trim();
-    if (!text) return;
-    const codeMatch = text.match(/\b([A-Z0-9]{10})\b/);
-    const phoneMatch = text.match(/(?:\+?254|0)(?:7|1)\d{8}/);
-    const nameMatch = text.match(
-      /(?:from|to)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})(?=\s+(?:\+?254|0)\d|\s+on\b|\s+for\b|\.|,|$)/i
-    );
-    if (codeMatch) setMpesaCode(codeMatch[1].toUpperCase());
-    if (nameMatch?.[1]) setBuyerName(nameMatch[1].trim());
-    if (phoneMatch?.[0]) setBuyerPhone(phoneMatch[0]);
-    if (codeMatch || nameMatch?.[1]) {
-      setAutoDetectedNotice(
-        `Auto-filled ${codeMatch?.[1]?.toUpperCase() || ''}${nameMatch?.[1] ? ` • ${nameMatch[1].trim()}` : ''}`
-      );
+    const parsed = parseMpesaSmsText(raw);
+    if (parsed.code) setMpesaCode(parsed.code);
+    if (parsed.buyerName) setBuyerName(parsed.buyerName);
+    if (parsed.buyerPhone) setBuyerPhone(parsed.buyerPhone);
+    if (parsed.code || parsed.buyerName || parsed.amountKsh) {
+      const parts = [
+        parsed.code,
+        parsed.amountKsh ? `Ksh ${parsed.amountKsh.toLocaleString()}` : undefined,
+        parsed.buyerName,
+      ].filter(Boolean);
+      setAutoDetectedNotice(`Auto-filled ${parts.join(' • ')}`);
     }
   };
 
@@ -376,7 +378,9 @@ export const SalesLogger: React.FC = () => {
       }
     );
 
-    if (!__DEV__) {
+    const apiBase = getApiBaseUrl();
+    const isLocalDevServer = /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i.test(apiBase);
+    if (!__DEV__ || !isLocalDevServer) {
       return () => {
         sub.remove();
       };
@@ -385,7 +389,7 @@ export const SalesLogger: React.FC = () => {
     let cancelled = false;
     const pollSimulatedSms = async () => {
       try {
-        const resp = await fetch(`${getApiBaseUrl()}/dev/latest-mpesa-sms`);
+        const resp = await fetch(`${apiBase}/dev/latest-mpesa-sms`);
         if (!resp.ok) return;
         const json = (await resp.json()) as {
           sms?: { id: string; sender: string; body: string } | null;
@@ -408,6 +412,20 @@ export const SalesLogger: React.FC = () => {
       sub.remove();
     };
   }, [paymentMethod]);
+
+  // Auto-apply recent incoming M-Pesa SMS captured while user was on another tab
+  useEffect(() => {
+    if (paymentMethod !== 'MPESA' || !lastIncomingMpesaSms) return;
+    const isFresh = Date.now() - lastIncomingMpesaSms.receivedAt < 10 * 60 * 1000;
+    if (!isFresh) {
+      clearLastIncomingMpesaSms();
+      return;
+    }
+    if (!mpesaCode.trim() && lastIncomingMpesaSms.code) {
+      parseMpesaSms(lastIncomingMpesaSms.rawBody);
+      clearLastIncomingMpesaSms();
+    }
+  }, [paymentMethod, lastIncomingMpesaSms, mpesaCode, clearLastIncomingMpesaSms]);
 
   // Credit Liability & Consent Verification State
   const [creditAuthMode, setCreditAuthMode] = useState<'SMS' | 'GUARANTOR'>('SMS');
@@ -472,8 +490,8 @@ export const SalesLogger: React.FC = () => {
 
   const adjustQuantity = (delta: number) => {
     setQuantity(prev => {
-      const next = prev + delta;
-      if (next < 1) return 1;
+      const next = Math.round((prev + delta) * 100) / 100;
+      if (next < 0.5) return 0.5;
       if (availableStock > 0 && next > availableStock) {
         Alert.alert(
           'Maximum Stock Limit',
@@ -887,7 +905,7 @@ export const SalesLogger: React.FC = () => {
 
           {/* Quick preset buttons */}
           <View style={styles.presetsRow}>
-            {[5, 10, 20].map(val => (
+            {[0.5, 5, 10, 20].map(val => (
               <TouchableOpacity 
                 key={val} 
                 style={[
@@ -903,7 +921,9 @@ export const SalesLogger: React.FC = () => {
                   }
                 }}
               >
-                <Text style={[styles.presetPillText, isDarkMode && { color: '#7DD3FC' }]}>+{val}</Text>
+                <Text style={[styles.presetPillText, isDarkMode && { color: '#7DD3FC' }]}>
+                  {val === 0.5 ? '0.5' : `+${val}`}
+                </Text>
               </TouchableOpacity>
             ))}
           </View>
@@ -1057,6 +1077,34 @@ export const SalesLogger: React.FC = () => {
                 </Text>
               </TouchableOpacity>
             </View>
+            {lastIncomingMpesaSms && lastIncomingMpesaSms.code && (
+              <TouchableOpacity
+                onPress={() => {
+                  parseMpesaSms(lastIncomingMpesaSms.rawBody);
+                  clearLastIncomingMpesaSms();
+                }}
+                activeOpacity={0.85}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  backgroundColor: isDarkMode ? '#14532D' : '#DCFCE7',
+                  borderColor: '#10B981',
+                  borderWidth: 1,
+                  borderRadius: 10,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  marginBottom: 6,
+                }}
+              >
+                <Ionicons name="flash" size={14} color="#059669" />
+                <Text style={{ fontSize: 11, fontWeight: '800', color: isDarkMode ? '#A7F3D0' : '#065F46', flex: 1 }}>
+                  Tap to apply incoming M-Pesa: {lastIncomingMpesaSms.code}
+                  {lastIncomingMpesaSms.amountKsh ? ` • Ksh ${lastIncomingMpesaSms.amountKsh.toLocaleString()}` : ''}
+                  {lastIncomingMpesaSms.buyerName ? ` (${lastIncomingMpesaSms.buyerName})` : ''}
+                </Text>
+              </TouchableOpacity>
+            )}
             {autoDetectedNotice && (
               <View
                 style={{

@@ -29,6 +29,7 @@ const TouchableOpacity: React.FC<React.ComponentProps<typeof RNTouchableOpacity>
   />
 );
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
 import { CreditEntry, CustomerCredit, InHouseCreditRating } from '../../types';
@@ -49,7 +50,17 @@ export const CreditRecordsView: React.FC<CreditRecordsViewProps> = ({
     recordCreditRepayment,
     approveCreditSale,
     rejectCreditSale,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      customerCredits: s.customerCredits,
+      role: s.role,
+      currentUserName: s.currentUserName,
+      masterName: s.masterName,
+      recordCreditRepayment: s.recordCreditRepayment,
+      approveCreditSale: s.approveCreditSale,
+      rejectCreditSale: s.rejectCreditSale,
+    }))
+  );
 
   const effectiveMaster = masterName || (role === 'MERCHANT' ? currentUserName : '') || 'Master';
 

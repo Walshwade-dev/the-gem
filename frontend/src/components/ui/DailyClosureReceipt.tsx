@@ -20,6 +20,7 @@ import {
   Platform,
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
 import { DailyReconciliation } from '../../types';
@@ -50,11 +51,34 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
     approveDailyReconciliation,
     toggleNccCessPayment,
     toggleExpensePaid,
+    markLaborerPaid,
     masterPhoneNumber,
     currentUserPhone,
     selectedSimSubId,
     incrementSimSmsSent,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      reconciliations: s.reconciliations,
+      storeName: s.storeName,
+      currentUserName: s.currentUserName,
+      masterName: s.masterName,
+      role: s.role,
+      currentBatch: s.currentBatch,
+      sales: s.sales,
+      expenses: s.expenses,
+      casualLaborers: s.casualLaborers,
+      customerCredits: s.customerCredits,
+      performCobReconciliation: s.performCobReconciliation,
+      approveDailyReconciliation: s.approveDailyReconciliation,
+      toggleNccCessPayment: s.toggleNccCessPayment,
+      toggleExpensePaid: s.toggleExpensePaid,
+      markLaborerPaid: s.markLaborerPaid,
+      masterPhoneNumber: s.masterPhoneNumber,
+      currentUserPhone: s.currentUserPhone,
+      selectedSimSubId: s.selectedSimSubId,
+      incrementSimSmsSent: s.incrementSimSmsSent,
+    }))
+  );
 
   const effectiveMaster = masterName || (role === 'MERCHANT' ? currentUserName : '') || 'Master';
   const monospaceFont = Platform.OS === 'ios' ? 'Courier' : 'monospace';
@@ -226,25 +250,89 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
   const totalCreditSum = creditEntries.reduce((sum, c) => sum + c.amount, 0);
   const salesAfterCredit = grossSalesSum - totalCreditSum;
 
-  // Live Expenses & Deductions Tracking
+  // Live Expenses & Deductions Tracking (scoped to active/selected batch)
+  const targetBatchId = isViewingLive
+    ? currentBatch?.id
+    : (activeRec?.batchId ?? currentBatch?.id);
+  const scopedExpenses = useMemo(
+    () => (targetBatchId ? expenses.filter((e) => e.batchId === targetBatchId) : expenses),
+    [expenses, targetBatchId]
+  );
+
+  const dailyLaborers = useMemo(() => {
+    const batchLaborers = targetBatchId
+      ? casualLaborers.filter((l) => l.batchId === targetBatchId)
+      : casualLaborers;
+    if (!isViewingLive && activeRec?.date && /^\d{4}-\d{2}-\d{2}$/.test(activeRec.date)) {
+      const sameDay = batchLaborers.filter((l) => l.date === activeRec.date);
+      return sameDay.length > 0 ? sameDay : batchLaborers;
+    }
+    if (isViewingLive && latestClosedRec?.date && /^\d{4}-\d{2}-\d{2}$/.test(latestClosedRec.date)) {
+      return batchLaborers.filter((l) => l.date > latestClosedRec.date);
+    }
+    return batchLaborers;
+  }, [casualLaborers, targetBatchId, isViewingLive, activeRec, latestClosedRec]);
+
   const nccNets = currentBatch?.nccDeclaredNets ?? openingG1;
   const nccCess = currentBatch?.nccCessPaid ?? (nccNets * 16);
   const isNccPaid = currentBatch?.isNccCessPaid ?? false;
 
-  const watchmanExpense = expenses.find((e) => e.category === 'WATCHMAN');
+  const watchmanExpense = scopedExpenses.find((e) => e.category === 'WATCHMAN');
   const watchmanFee = watchmanExpense?.amount ?? 0;
   const isWatchmanPaid = watchmanExpense?.isPaid ?? false;
 
-  const sweeperExpense = expenses.find((e) => e.category === 'CLEANER' || (e.category as string) === 'SWEEPING_AND_SANITATION');
+  const sweeperExpense = scopedExpenses.find(
+    (e) => e.category === 'CLEANER' || (e.category as string) === 'SWEEPING_AND_SANITATION'
+  );
   const sweepersFee = sweeperExpense?.amount ?? 0;
   const isSweepersPaid = sweeperExpense?.isPaid ?? false;
 
-  const labor1 = casualLaborers.find((l) => l.workerName.includes('1') || l.workerName.toLowerCase().includes('person 1'))?.agreedWage ?? 0;
-  const labor2 = casualLaborers.find((l) => l.workerName.includes('Assistant') || l.workerName.toLowerCase().includes('assistant'))?.agreedWage ?? 0;
-  const isLaborPaid = true; // casual laborers on-site daily wage
+  const otherScopedExpenses = scopedExpenses.filter(
+    (e) =>
+      e.category !== 'WATCHMAN' &&
+      e.category !== 'CLEANER' &&
+      (e.category as string) !== 'SWEEPING_AND_SANITATION' &&
+      (e.category as string) !== 'NCC_CESS' &&
+      e.category !== 'DEMURRAGE' &&
+      (e.category as string) !== 'COUNTY_CESS'
+  );
+
+  const paidLaborCash = dailyLaborers
+    .filter((l) => l.isPaid && l.paidVia !== 'MPESA')
+    .reduce((sum, l) => sum + l.agreedWage, 0);
+  const paidLaborMpesa = dailyLaborers
+    .filter((l) => l.isPaid && l.paidVia === 'MPESA')
+    .reduce((sum, l) => sum + l.agreedWage, 0);
+  const paidLaborTotal = paidLaborCash + paidLaborMpesa;
+
+  const otherPaidCash = otherScopedExpenses
+    .filter((e) => e.isPaid && e.paidVia !== 'MPESA')
+    .reduce((sum, e) => sum + e.amount, 0);
+  const otherPaidMpesa = otherScopedExpenses
+    .filter((e) => e.isPaid && e.paidVia === 'MPESA')
+    .reduce((sum, e) => sum + e.amount, 0);
+  const otherPaidTotal = otherPaidCash + otherPaidMpesa;
+
+  const cashExpensesSum =
+    (isNccPaid ? nccCess : 0) +
+    (isWatchmanPaid && watchmanExpense?.paidVia !== 'MPESA' ? watchmanFee : 0) +
+    (isSweepersPaid && sweeperExpense?.paidVia !== 'MPESA' ? sweepersFee : 0) +
+    otherPaidCash +
+    paidLaborCash;
+
+  const mpesaExpensesSum =
+    (isWatchmanPaid && watchmanExpense?.paidVia === 'MPESA' ? watchmanFee : 0) +
+    (isSweepersPaid && sweeperExpense?.paidVia === 'MPESA' ? sweepersFee : 0) +
+    otherPaidMpesa +
+    paidLaborMpesa;
 
   // Total deductions: Calculated based on approved/collected deductions
-  const totalExpensesSum = (isNccPaid ? nccCess : 0) + (isWatchmanPaid ? watchmanFee : 0) + (isSweepersPaid ? sweepersFee : 0) + labor1 + labor2;
+  const totalExpensesSum =
+    (isNccPaid ? nccCess : 0) +
+    (isWatchmanPaid ? watchmanFee : 0) +
+    (isSweepersPaid ? sweepersFee : 0) +
+    otherPaidTotal +
+    paidLaborTotal;
 
   // Balance After expenses
   const balanceAfterExpenses = salesAfterCredit - totalExpensesSum;
@@ -263,11 +351,11 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
   }, [liveBatchSales]);
 
   const cashDeposited = isViewingLive
-    ? Math.max(0, liveCashSales - totalExpensesSum)
+    ? Math.max(0, liveCashSales - cashExpensesSum)
     : (activeRec?.actualCashInHand ?? 0);
 
   const mpesaDirect = isViewingLive
-    ? liveMpesaSales
+    ? Math.max(0, liveMpesaSales - mpesaExpensesSum)
     : (activeRec?.mpesaSalesToday ?? 0);
 
   const totalRemitted = cashDeposited + mpesaDirect;
@@ -591,13 +679,87 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
             </TouchableOpacity>
           </View>
 
+          {/* Other Batch Expenses */}
+          {otherScopedExpenses.map((exp) => {
+            const isExpPaid = Boolean(exp.isPaid);
+            return (
+              <View key={exp.id} style={styles.expenseApprovalRow}>
+                <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont, flex: 1 }, isDarkMode && { color: '#CFE9EC' }]}>
+                  {exp.description || exp.category}: {exp.amount.toLocaleString()}
+                </Text>
+                <TouchableOpacity
+                  style={[
+                    styles.deductionStatusChip,
+                    isExpPaid ? styles.chipPaid : styles.chipPending,
+                    isDarkMode && {
+                      backgroundColor: '#256A71',
+                      borderWidth: 0.75,
+                      borderColor: isExpPaid ? '#7AB5BC' : '#FDE68A',
+                    },
+                  ]}
+                  onPress={() => toggleExpensePaid(exp.id)}
+                  disabled={!isViewingLive}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons
+                    name={isExpPaid ? 'checkmark-circle' : 'time-outline'}
+                    size={11}
+                    color={isDarkMode ? (isExpPaid ? '#F0FDFA' : '#FDE68A') : (isExpPaid ? '#059669' : '#D97706')}
+                  />
+                  <Text style={[styles.chipText, { color: isDarkMode ? (isExpPaid ? '#F0FDFA' : '#FDE68A') : (isExpPaid ? '#059669' : '#D97706') }]}>
+                    {isExpPaid ? 'COLLECTED' : 'APPROVE COLLECTED'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            );
+          })}
+
           {/* Labour */}
-          <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            Labour: Sales person 1 = {labor1.toLocaleString()}
-          </Text>
-          <Text style={[styles.receiptTextIndentExtra, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
-            Sales Assistant = {labor2.toLocaleString()}
-          </Text>
+          {dailyLaborers.length === 0 ? (
+            <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+              Labour: None (Ksh 0)
+            </Text>
+          ) : (
+            <View>
+              <Text style={[styles.receiptTextIndent, { fontFamily: monospaceFont }, isDarkMode && { color: '#CFE9EC' }]}>
+                Labour:
+              </Text>
+              {dailyLaborers.map((worker) => (
+                <View key={worker.id} style={styles.expenseApprovalRow}>
+                  <Text style={[styles.receiptTextIndentExtra, { fontFamily: monospaceFont, flex: 1 }, isDarkMode && { color: '#CFE9EC' }]}>
+                    {worker.workerName} ({worker.task}): {worker.agreedWage.toLocaleString()}
+                  </Text>
+                  <TouchableOpacity
+                    style={[
+                      styles.deductionStatusChip,
+                      worker.isPaid ? styles.chipPaid : styles.chipPending,
+                      isDarkMode && {
+                        backgroundColor: '#256A71',
+                        borderWidth: 0.75,
+                        borderColor: worker.isPaid ? '#7AB5BC' : '#FDE68A',
+                      },
+                    ]}
+                    onPress={() => {
+                      if (!worker.isPaid && isViewingLive) {
+                        void markLaborerPaid(worker.id, 'CASH');
+                      }
+                    }}
+                    disabled={worker.isPaid || !isViewingLive}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name={worker.isPaid ? 'checkmark-circle' : 'time-outline'}
+                      size={11}
+                      color={isDarkMode ? (worker.isPaid ? '#F0FDFA' : '#FDE68A') : (worker.isPaid ? '#059669' : '#D97706')}
+                    />
+                    <Text style={[styles.chipText, { color: isDarkMode ? (worker.isPaid ? '#F0FDFA' : '#FDE68A') : (worker.isPaid ? '#059669' : '#D97706') }]}>
+                      {worker.isPaid ? `PAID (${worker.paidVia || 'CASH'})` : 'APPROVE PAID'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </View>
+          )}
 
           <Text style={[styles.receiptTextResult, { fontFamily: monospaceFont, paddingLeft: 0, marginTop: 6 }, isDarkMode && { color: '#FDE68A' }]}>
             Total approved deductions = Ksh {totalExpensesSum.toLocaleString()}

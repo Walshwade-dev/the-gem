@@ -45,7 +45,8 @@
             "backgroundColor": "#1D575D"
           }
         }
-      ]
+      ],
+      "expo-sharing"
     ]
   }
 }

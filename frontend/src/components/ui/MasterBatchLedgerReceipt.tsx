@@ -21,6 +21,7 @@ import {
   Share,
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
 import { BatchPurchaseCosts } from '../../types';
@@ -49,7 +50,22 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
     masterName,
     role,
     updateBatchPurchaseCosts,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
+      sales: s.sales,
+      expenses: s.expenses,
+      casualLaborers: s.casualLaborers,
+      creditRepayments: s.creditRepayments,
+      reconciliations: s.reconciliations,
+      storeName: s.storeName,
+      currentUserName: s.currentUserName,
+      masterName: s.masterName,
+      role: s.role,
+      updateBatchPurchaseCosts: s.updateBatchPurchaseCosts,
+    }))
+  );
 
   const currentBatch =
     (selectedBatchId
@@ -1059,7 +1075,16 @@ export const BatchDispatchReportCard: React.FC<{
     expenses,
     casualLaborers,
     creditRepayments,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
+      sales: s.sales,
+      expenses: s.expenses,
+      casualLaborers: s.casualLaborers,
+      creditRepayments: s.creditRepayments,
+    }))
+  );
 
   const currentBatch =
     (selectedBatchId

@@ -2,13 +2,20 @@ import React from 'react';
 import { StyleSheet, TextProps } from 'react-native';
 import { useAppStore } from '../store/useAppStore';
 
+export const TextScaleContext = React.createContext<number>(1);
+
+export const TextScaleProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const scale = useAppStore((s) => s.uiTextScale) || 1;
+  return React.createElement(TextScaleContext.Provider, { value: scale }, children);
+};
+
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const RN = require('react-native') as Record<string, unknown>;
 const OriginalText = RN.Text as React.ComponentType<TextProps & { ref?: React.Ref<unknown> }>;
 
 if (OriginalText && !(OriginalText as { __gemZoomWrapped?: boolean }).__gemZoomWrapped) {
   const ZoomableText = React.forwardRef<unknown, TextProps>((props, ref) => {
-    const scale = useAppStore((s) => s.uiTextScale);
+    const scale = React.useContext(TextScaleContext);
 
     if (!scale || Math.abs(scale - 1) < 0.01) {
       return React.createElement(OriginalText, { ...props, ref });

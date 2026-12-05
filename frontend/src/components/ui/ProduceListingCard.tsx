@@ -3,10 +3,13 @@
 // Packaging variants, produce photos, stock status, and promotional badges
 // ============================================================================
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { View, Text, StyleSheet, Image, TouchableOpacity, Share, Alert } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useShallow } from 'zustand/react/shallow';
 import { THEME } from '../../constants/theme';
+import { useAppStore } from '../../store/useAppStore';
+import { buildProductShareText, shareCardScreenshot } from '../../utils/productShare';
 
 export interface ProduceListingItem {
   id: string;
@@ -38,26 +41,65 @@ export const ProduceListingCard: React.FC<ProduceListingCardProps> = ({
   role = 'MERCHANT',
   isDarkMode = false,
 }) => {
+  const { acceptedPaymentModes, pochiPhoneNumber } = useAppStore(
+    useShallow((s) => ({
+      acceptedPaymentModes: s.acceptedPaymentModes,
+      pochiPhoneNumber: s.pochiPhoneNumber,
+    }))
+  );
+  const cardCaptureRef = useRef<React.ComponentRef<typeof View>>(null);
   const [activePhotoIdx, setActivePhotoIdx] = useState(0);
-  const photos = (item.photoUrls && item.photoUrls.length > 0) ? item.photoUrls : [item.photoUrl];
-  const currentPhoto = photos[activePhotoIdx] || item.photoUrl;
+  const photos = ((item.photoUrls && item.photoUrls.length > 0) ? item.photoUrls : [item.photoUrl]).filter(Boolean);
+  const currentPhoto = photos[activePhotoIdx] || '';
 
   const pricePerKg = Math.round(item.pricePerBag / (item.weightKg || 1));
 
-  const handleShareAdvert = async () => {
-    const msg = `🧅 *WAKULIMA WHOLESALE ONIONS - THE GEM* 🧅\n` +
-      `📦 Produce: ${item.title} (${item.grade === 'GRADE_1' ? 'Grade 1' : 'Grade 2'})\n` +
-      `⚖️ Packaging: ${item.packaging.replace('_', ' ')} (${item.weightKg} kg)\n` +
-      `💰 Price: Ksh ${item.pricePerBag.toLocaleString()} (~Ksh ${pricePerKg}/kg)\n` +
-      `🚚 Origin: ${item.origin}\n` +
-      `📍 Location: Wakulima Market (Marikiti), Nairobi\n` +
-      `⚡ Available Stock: ${item.availableBags} units. Fast collection coordination available!`;
-
+  const shareTextOnly = async () => {
+    const msg = buildProductShareText({
+      title: item.title,
+      grade: item.grade,
+      weightKg: item.weightKg,
+      packaging: item.packaging,
+      pricePerBag: item.pricePerBag,
+      origin: item.origin,
+      acceptedPaymentModes,
+      pochiPhoneNumber,
+    });
     try {
-      await Share.share({ message: msg, title: 'Wakulima Onion Wholesale' });
+      await Share.share({ message: msg, title: `${item.title} - The Gem` });
     } catch {
       Alert.alert('Share Error', 'Could not open share dialog.');
     }
+  };
+
+  const shareImageCard = async () => {
+    const fallback = buildProductShareText({
+      title: item.title,
+      grade: item.grade,
+      weightKg: item.weightKg,
+      packaging: item.packaging,
+      pricePerBag: item.pricePerBag,
+      origin: item.origin,
+      acceptedPaymentModes,
+      pochiPhoneNumber,
+    });
+    try {
+      await shareCardScreenshot(cardCaptureRef, fallback, `${item.title} - The Gem`);
+    } catch {
+      Alert.alert('Share Error', 'Could not capture or share product card.');
+    }
+  };
+
+  const handleShareAdvert = () => {
+    Alert.alert(
+      'Share Product to Customer',
+      'Choose how to share this product:',
+      [
+        { text: 'Share Card Image (WhatsApp)', onPress: () => void shareImageCard() },
+        { text: 'Share Text Only', onPress: () => void shareTextOnly() },
+        { text: 'Cancel', style: 'cancel' },
+      ]
+    );
   };
 
   const getTagStyle = (tag: string) => {
@@ -79,77 +121,104 @@ export const ProduceListingCard: React.FC<ProduceListingCardProps> = ({
 
   return (
     <View style={[styles.card, isDarkMode && styles.cardDark]}>
-      {/* Produce Image with Tag Overlays */}
-      <View style={styles.imageWrapper}>
-        <Image source={{ uri: currentPhoto }} style={styles.image} resizeMode="cover" />
-        <View style={styles.badgeRow}>
-          <View style={[styles.gradePill, item.grade === 'GRADE_1' ? styles.grade1Pill : styles.grade2Pill]}>
-            <Text style={styles.gradePillText}>{item.grade === 'GRADE_1' ? 'GRADE 1' : 'GRADE 2'}</Text>
+      <View
+        ref={cardCaptureRef}
+        collapsable={false}
+        style={{ backgroundColor: isDarkMode ? '#1B4F55' : '#FFFFFF' }}
+      >
+        {/* Produce Image with Tag Overlays */}
+        <View style={styles.imageWrapper}>
+          {currentPhoto ? (
+            <Image source={{ uri: currentPhoto }} style={styles.image} resizeMode="cover" />
+          ) : (
+            <View
+              style={[
+                styles.image,
+                {
+                  backgroundColor: isDarkMode ? '#144449' : '#F1F5F9',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                },
+              ]}
+            >
+              <Ionicons name="image-outline" size={28} color={isDarkMode ? '#7AB5BC' : '#94A3B8'} />
+              <Text style={{ fontSize: 11, fontWeight: '700', color: isDarkMode ? '#9AC7CC' : '#64748B' }}>
+                No photo
+              </Text>
+            </View>
+          )}
+          <View style={styles.badgeRow}>
+            <View style={[styles.gradePill, item.grade === 'GRADE_1' ? styles.grade1Pill : styles.grade2Pill]}>
+              <Text style={styles.gradePillText}>{item.grade === 'GRADE_1' ? 'GRADE 1' : 'GRADE 2'}</Text>
+            </View>
+            <View style={[styles.stockPill, item.availableBags === 0 && styles.stockPillZero]}>
+              <Ionicons name="cube" size={11} color="#FFFFFF" />
+              <Text style={styles.stockPillText}>
+                {item.availableBags === 0 ? '0 left (Out of Stock)' : `${item.availableBags} left`}
+              </Text>
+            </View>
           </View>
-          <View style={[styles.stockPill, item.availableBags === 0 && styles.stockPillZero]}>
-            <Ionicons name="cube" size={11} color="#FFFFFF" />
-            <Text style={styles.stockPillText}>
-              {item.availableBags === 0 ? '0 left (Out of Stock)' : `${item.availableBags} left`}
-            </Text>
-          </View>
+
+          {/* Multi-view image switcher if 2+ views available */}
+          {photos.length > 1 && (
+            <View style={styles.multiPhotoSwitcher}>
+              {photos.map((_, idx) => (
+                <TouchableOpacity
+                  key={idx}
+                  style={[styles.switcherDot, activePhotoIdx === idx && styles.switcherDotActive]}
+                  onPress={() => setActivePhotoIdx(idx)}
+                >
+                  <Text style={[styles.switcherText, activePhotoIdx === idx && styles.switcherTextActive]}>
+                    View {idx + 1}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          )}
         </View>
 
-        {/* Multi-view image switcher if 2+ views available */}
-        {photos.length > 1 && (
-          <View style={styles.multiPhotoSwitcher}>
-            {photos.map((_, idx) => (
-              <TouchableOpacity
-                key={idx}
-                style={[styles.switcherDot, activePhotoIdx === idx && styles.switcherDotActive]}
-                onPress={() => setActivePhotoIdx(idx)}
-              >
-                <Text style={[styles.switcherText, activePhotoIdx === idx && styles.switcherTextActive]}>
-                  View {idx + 1}
-                </Text>
-              </TouchableOpacity>
-            ))}
+        {/* Card Content Body */}
+        <View style={[styles.content, { paddingBottom: 0 }]}>
+          {/* Tags Row */}
+          <View style={styles.tagsContainer}>
+            {item.tags.map((tag) => {
+              const style = getTagStyle(tag);
+              return (
+                <View key={tag} style={[styles.tagPill, { backgroundColor: style.bg, borderColor: style.border }]}>
+                  <Text style={[styles.tagText, { color: style.text }]}>{tag}</Text>
+                </View>
+              );
+            })}
           </View>
-        )}
+
+          {/* Title & Origin */}
+          <Text style={[styles.title, isDarkMode && styles.textWhite]}>{item.title}</Text>
+          <Text style={[styles.originText, isDarkMode && { color: '#CFE9EC' }]}>
+            📍 Origin: {item.origin} • {item.packaging.replace('_', ' ')}
+          </Text>
+
+          {/* Pricing Info */}
+          <View style={[styles.pricingRow, isDarkMode && styles.pricingRowDark]}>
+            <View>
+              <Text style={[styles.priceLabel, isDarkMode && { color: '#CFE9EC' }]}>WHOLESALE PRICE</Text>
+              <Text style={[styles.priceValue, isDarkMode && { color: '#7DD3FC' }]}>
+                Ksh {item.pricePerBag.toLocaleString()}
+              </Text>
+              {item.minPrice !== undefined && item.minPrice > 0 ? (
+                <Text style={[styles.minFloorText, isDarkMode && { color: '#FDE68A' }]}>
+                  Min Floor: Ksh {item.minPrice.toLocaleString()}
+                </Text>
+              ) : null}
+            </View>
+            <View style={[styles.unitPriceBox, isDarkMode && styles.unitPriceBoxDark]}>
+              <Text style={[styles.unitPriceText, isDarkMode && { color: '#7DD3FC' }]}>~Ksh {pricePerKg} / kg</Text>
+            </View>
+          </View>
+        </View>
       </View>
 
-      {/* Card Content Body */}
-      <View style={styles.content}>
-        {/* Tags Row */}
-        <View style={styles.tagsContainer}>
-          {item.tags.map((tag) => {
-            const style = getTagStyle(tag);
-            return (
-              <View key={tag} style={[styles.tagPill, { backgroundColor: style.bg, borderColor: style.border }]}>
-                <Text style={[styles.tagText, { color: style.text }]}>{tag}</Text>
-              </View>
-            );
-          })}
-        </View>
-
-        {/* Title & Origin */}
-        <Text style={[styles.title, isDarkMode && styles.textWhite]}>{item.title}</Text>
-        <Text style={[styles.originText, isDarkMode && { color: '#CFE9EC' }]}>
-          📍 Origin: {item.origin} • {item.packaging.replace('_', ' ')}
-        </Text>
-
-        {/* Pricing Info */}
-        <View style={[styles.pricingRow, isDarkMode && styles.pricingRowDark]}>
-          <View>
-            <Text style={[styles.priceLabel, isDarkMode && { color: '#CFE9EC' }]}>WHOLESALE PRICE</Text>
-            <Text style={[styles.priceValue, isDarkMode && { color: '#7DD3FC' }]}>
-              Ksh {item.pricePerBag.toLocaleString()}
-            </Text>
-            {item.minPrice !== undefined && item.minPrice > 0 ? (
-              <Text style={[styles.minFloorText, isDarkMode && { color: '#FDE68A' }]}>
-                Min Floor: Ksh {item.minPrice.toLocaleString()}
-              </Text>
-            ) : null}
-          </View>
-          <View style={[styles.unitPriceBox, isDarkMode && styles.unitPriceBoxDark]}>
-            <Text style={[styles.unitPriceText, isDarkMode && { color: '#7DD3FC' }]}>~Ksh {pricePerKg} / kg</Text>
-          </View>
-        </View>
-
+      <View style={[styles.content, { paddingTop: 0 }]}>
         {/* Action Controls */}
         <View style={styles.actionsRow}>
           <TouchableOpacity

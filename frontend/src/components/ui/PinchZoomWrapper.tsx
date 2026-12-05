@@ -1,6 +1,8 @@
 import React, { useMemo, useRef } from 'react';
 import { PanResponder, Text, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppStore } from '../../store/useAppStore';
+import { TextScaleContext } from '../../utils/setupTextZoom';
 
 interface PinchZoomWrapperProps {
   children: React.ReactNode;
@@ -66,42 +68,74 @@ export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) 
     [setUiTextScale]
   );
 
-  const scale = uiTextScale || 1;
-  const isZoomed = Math.abs(scale - 1) > 0.01;
-
   return (
     <View style={{ flex: 1, width: '100%' }} {...panResponder.panHandlers}>
       {children}
+    </View>
+  );
+};
 
-      {isZoomed && (
+export const ZoomControlsOverlay: React.FC = () => {
+  const uiTextScale = useAppStore((s) => s.uiTextScale);
+  const setUiTextScale = useAppStore((s) => s.setUiTextScale);
+  const insets = useSafeAreaInsets();
+
+  const scale = uiTextScale || 1;
+  const isZoomed = Math.abs(scale - 1) > 0.01;
+  if (!isZoomed) return null;
+
+  return (
+    <View
+      pointerEvents="box-none"
+      style={{
+        position: 'absolute',
+        right: 14,
+        bottom: Math.max(insets.bottom, 12) + 84,
+        zIndex: 1000,
+        elevation: 20,
+      }}
+    >
+      <TextScaleContext.Provider value={1}>
         <View
           style={{
-            position: 'absolute',
-            right: 14,
-            bottom: 92,
-            backgroundColor: 'rgba(15, 23, 42, 0.88)',
-            paddingHorizontal: 10,
-            paddingVertical: 6,
+            backgroundColor: 'rgba(15, 23, 42, 0.94)',
+            paddingHorizontal: 12,
+            paddingVertical: 8,
             borderRadius: 999,
+            borderWidth: 1,
+            borderColor: 'rgba(94, 234, 212, 0.45)',
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 8,
-            zIndex: 999,
+            gap: 10,
+            shadowColor: '#000000',
+            shadowOffset: { width: 0, height: 4 },
+            shadowOpacity: 0.28,
+            shadowRadius: 8,
+            elevation: 20,
           }}
         >
-          <TouchableOpacity onPress={() => setUiTextScale(scale - 0.1)} hitSlop={8}>
+          <TouchableOpacity
+            onPress={() => setUiTextScale(scale - 0.1)}
+            hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+          >
             <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '900' }}>A-</Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => setUiTextScale(1)} hitSlop={8}>
+          <TouchableOpacity
+            onPress={() => setUiTextScale(1)}
+            hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+          >
             <Text style={{ color: '#5EEAD4', fontSize: 11, fontWeight: '800' }}>
               {Math.round(scale * 100)}% • Reset
             </Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => setUiTextScale(scale + 0.1)} hitSlop={8}>
+          <TouchableOpacity
+            onPress={() => setUiTextScale(scale + 0.1)}
+            hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+          >
             <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '900' }}>A+</Text>
           </TouchableOpacity>
         </View>
-      )}
+      </TextScaleContext.Provider>
     </View>
   );
 };
