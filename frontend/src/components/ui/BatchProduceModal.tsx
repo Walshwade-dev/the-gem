@@ -33,6 +33,7 @@ import {
   formatPaymentModesLabel,
   shareCardScreenshot,
 } from '../../utils/productShare';
+import { getEffectiveTruckDay } from '../../utils/truckNcc';
 
 interface BatchProduceModalProps {
   visible: boolean;
@@ -91,6 +92,10 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
   const batchProducts = currentBatch
     ? allBatchProducts.filter((p) => p.batchId === currentBatch.id)
     : allBatchProducts;
+  const effectiveTruckDay = getEffectiveTruckDay(
+    [storeCurrentBatch, ...historicalBatches],
+    currentBatch?.truckPlate
+  );
 
   // Upload Form, Price Adjustment & Master Batch Edit Visibility
   const [showUploadForm, setShowUploadForm] = useState(false);
@@ -545,7 +550,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     setShowPriceAdjustForm(false);
     Alert.alert(
       '✅ Batch Selling Prices Adjusted',
-      `Grade 1: Ksh ${p1.toLocaleString()} (Min Floor: Ksh ${m1 || 0})\nGrade 2: Ksh ${p2.toLocaleString()} (Min Floor: Ksh ${m2 || 0})\n\nUpdated for Day ${currentBatch?.dayNumber || 1} and synchronized across all seller terminals.`
+      `Grade 1: Ksh ${p1.toLocaleString()} (Min Floor: Ksh ${m1 || 0})\nGrade 2: Ksh ${p2.toLocaleString()} (Min Floor: Ksh ${m2 || 0})\n\nUpdated for Day ${effectiveTruckDay} and synchronized across all seller terminals.`
     );
   };
 
@@ -959,7 +964,7 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
                 <View style={styles.formSectionHeader}>
                   <Ionicons name="trending-down" size={16} color="#D97706" />
                   <Text style={[styles.formSectionTitle, isDarkMode && styles.textWhite]}>
-                    Adjust Batch Selling Prices (Day {currentBatch?.dayNumber || 1} in Market)
+                    Adjust Batch Selling Prices (Day {effectiveTruckDay} in Market)
                   </Text>
                 </View>
                 <Text style={styles.helperText}>

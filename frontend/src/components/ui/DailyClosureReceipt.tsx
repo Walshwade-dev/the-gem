@@ -29,6 +29,7 @@ import { normalizeKenyaE164, sendDirectSimSms } from '../../hooks/useSimSmsGatew
 import {
   computeTruckNccGroups,
   deduplicateTruckDailyExpenses,
+  getEffectiveTruckDay,
   getNairobiDateKey,
   getShortBatchLabel,
   isNccExpense,
@@ -133,7 +134,10 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = React.mem
   const isAggregated = receiptScope === 'ALL' && scopedBatches.length > 1;
   const isViewingLive = selectedView === 'LIVE';
   const todayDateKey = getNairobiDateKey();
-  const liveDayNumber = Math.max(1, ...scopedBatches.map((b) => b.dayNumber || 1));
+  const liveDayNumber = getEffectiveTruckDay(
+    allKnownBatches,
+    isAggregated ? undefined : primaryScopedBatch?.truckPlate
+  );
 
   // Only CLOSED past days appear as history tabs; today's day is always represented by "Today (Live)".
   const historyGroups = useMemo(() => {

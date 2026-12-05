@@ -20,6 +20,7 @@ import { THEME } from '../../constants/theme';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/useAppStore';
 import { StaffActivityLog } from '../../types';
+import { getEffectiveTruckDay } from '../../utils/truckNcc';
 
 interface NotificationsModalProps {
   visible: boolean;
@@ -39,6 +40,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   const {
     customerCredits,
     currentBatch,
+    historicalBatches,
     reconciliations,
     creditRepayments,
     role,
@@ -49,6 +51,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     useShallow((s) => ({
       customerCredits: s.customerCredits,
       currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
       reconciliations: s.reconciliations,
       creditRepayments: s.creditRepayments,
       role: s.role,
@@ -56,6 +59,10 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
       stockDiscrepancyAlerts: s.stockDiscrepancyAlerts,
       resolveStockDiscrepancy: s.resolveStockDiscrepancy,
     }))
+  );
+  const effectiveTruckDay = getEffectiveTruckDay(
+    [currentBatch, ...historicalBatches],
+    currentBatch?.truckPlate
   );
 
   const [activeTab, setActiveTab] = useState<'ALERTS' | 'AUDIT_LOG'>('ALERTS');
@@ -302,14 +309,14 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                   <View style={{ flex: 1 }}>
                     <View style={styles.notifHeaderRow}>
                       <Text style={[styles.notifTitleSlate, isDarkMode && styles.textWhite]}>
-                        Truck Stay: Day {currentBatch.dayNumber} of 4
+                        Truck Stay: Day {effectiveTruckDay} of 4
                       </Text>
                       <Text style={styles.timeTag}>{currentBatch.truckPlate}</Text>
                     </View>
                     <Text style={[styles.notifBody, isDarkMode && { color: '#CBD5E1' }]}>
-                      {currentBatch.dayNumber === 1
+                      {effectiveTruckDay === 1
                         ? 'Day 1 Base County Cess active. No daily demurrage fees incurred today.'
-                        : `Currently on Day ${currentBatch.dayNumber}. Flat Ksh 1,000/day county demurrage applies.`}
+                        : `Currently on Day ${effectiveTruckDay}. Flat Ksh 1,000/day county demurrage applies.`}
                     </Text>
                   </View>
                 </View>

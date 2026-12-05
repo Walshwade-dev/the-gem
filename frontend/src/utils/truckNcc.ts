@@ -68,6 +68,57 @@ export function isSanitationExpense(e: Pick<DailyExpense, 'category' | 'descript
   );
 }
 
+export function isStoreBatch(batch: Pick<TruckBatch, 'batchNumber' | 'origin'>): boolean {
+  const region = batch.origin?.regionName || '';
+  const specific = batch.origin?.specificLocation || '';
+  const num = batch.batchNumber || '';
+  return /\bstore\b/i.test(region) || /\bstore\b/i.test(specific) || /store/i.test(num);
+}
+
+/**
+ * Picks the primary truck batch that dictates stay day & default selection:
+ * non-store stock being sold directly on the truck first, then largest entry stock,
+ * then highest dayNumber.
+ */
+export function getPrimaryTruckBatch(
+  batches: ReadonlyArray<TruckBatch | null | undefined>,
+  truckPlate?: string
+): TruckBatch | undefined {
+  const uniqueMap = new Map<string, TruckBatch>();
+  for (const b of batches) {
+    if (b?.id && !uniqueMap.has(b.id)) uniqueMap.set(b.id, b);
+  }
+  const all = Array.from(uniqueMap.values());
+  if (all.length === 0) return undefined;
+
+  const targetPlate = truckPlate ? normalizeTruckPlate(truckPlate) : null;
+  const plateMatched = targetPlate
+    ? all.filter((b) => normalizeTruckPlate(b.truckPlate) === targetPlate)
+    : all;
+  const pool = plateMatched.length > 0 ? plateMatched : all;
+  const activePool = pool.filter((b) => b.status === 'ACTIVE');
+  const candidates = activePool.length > 0 ? activePool : pool;
+
+  const sorted = [...candidates].sort((a, b) => {
+    const aStore = isStoreBatch(a) ? 1 : 0;
+    const bStore = isStoreBatch(b) ? 1 : 0;
+    if (aStore !== bStore) return aStore - bStore;
+    const netA = (a.initialGrade1Nets || 0) + (a.initialGrade2Nets || 0);
+    const netB = (b.initialGrade1Nets || 0) + (b.initialGrade2Nets || 0);
+    if (netB !== netA) return netB - netA;
+    return (b.dayNumber || 1) - (a.dayNumber || 1);
+  });
+
+  return sorted[0];
+}
+
+export function getEffectiveTruckDay(
+  batches: ReadonlyArray<TruckBatch | null | undefined>,
+  truckPlate?: string
+): number {
+  return getPrimaryTruckBatch(batches, truckPlate)?.dayNumber || 1;
+}
+
 export interface TruckNccGroup {
   plateKey: string;
   displayPlate: string;
@@ -105,15 +156,8 @@ export function computeTruckNccGroups(
   const groups: TruckNccGroup[] = [];
 
   for (const [plateKey, groupBatches] of byPlate.entries()) {
-    const sorted = [...groupBatches].sort((a, b) => {
-      const dayDiff = (b.dayNumber || 1) - (a.dayNumber || 1);
-      if (dayDiff !== 0) return dayDiff;
-      const netA = (a.initialGrade1Nets || 0) + (a.initialGrade2Nets || 0);
-      const netB = (b.initialGrade1Nets || 0) + (b.initialGrade2Nets || 0);
-      return netB - netA;
-    });
-    const primaryBatch = sorted[0];
-    const truckDay = Math.max(1, ...groupBatches.map((b) => b.dayNumber || 1));
+    const primaryBatch = getPrimaryTruckBatch(groupBatches) ?? groupBatches[0];
+    const truckDay = primaryBatch.dayNumber || 1;
     const isFlatDailyRate = truckDay >= 2;
     const displayPlate = (primaryBatch.truckPlate || plateKey).trim();
     const groupBatchIds = new Set(groupBatches.map((b) => b.id));

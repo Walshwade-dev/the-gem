@@ -14,6 +14,7 @@ import {
   TruckBatch,
   UserRole,
 } from '../types';
+import { getPrimaryTruckBatch } from '../utils/truckNcc';
 
 export interface BackendSyncPayload {
   serverTime: string;
@@ -303,6 +304,7 @@ export function mapSyncPayloadToStore(payload: BackendSyncPayload) {
     (activeSellerBatchId
       ? mappedBatches.find((b) => b.id === activeSellerBatchId)
       : undefined) ??
+    getPrimaryTruckBatch(mappedBatches) ??
     mappedBatches.find((b) => b.status === 'ACTIVE') ??
     null;
   const historicalBatches = mappedBatches.filter((b) => b.id !== currentBatch?.id);

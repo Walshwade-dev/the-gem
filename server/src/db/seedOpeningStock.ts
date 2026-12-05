@@ -59,7 +59,7 @@ const OPENING_SPECS: OpeningBatchSpec[] = [
     originRegionId: 'KE-KAJIADO',
     originRegionName: 'Kimana (Store)',
     originSpecificLocation: 'Kimana Store',
-    dayNumber: 1,
+    dayNumber: 3,
     netsLoaded: 45,
     initialGrade1NominalGrams: 900000, // 45 nets (15 x 3 old store stock)
     priceG1Cents: 140000,
@@ -146,7 +146,11 @@ export async function ensureDay3OpeningStock(db: AppDb): Promise<void> {
 
     for (const spec of OPENING_SPECS) {
       const [existing] = await db
-        .select({ id: schema.truckBatches.id })
+        .select({
+          id: schema.truckBatches.id,
+          dayNumber: schema.truckBatches.dayNumber,
+          status: schema.truckBatches.status,
+        })
         .from(schema.truckBatches)
         .where(
           and(
@@ -156,7 +160,15 @@ export async function ensureDay3OpeningStock(db: AppDb): Promise<void> {
         )
         .limit(1);
 
-      if (existing) continue;
+      if (existing) {
+        if (existing.status === 'ACTIVE' && existing.dayNumber < spec.dayNumber) {
+          await db
+            .update(schema.truckBatches)
+            .set({ dayNumber: spec.dayNumber })
+            .where(eq(schema.truckBatches.id, existing.id));
+        }
+        continue;
+      }
 
       const nccComputedPayableCents = computeNccPayableCents(
         spec.netsLoaded,

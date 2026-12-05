@@ -422,18 +422,39 @@ export async function registerBatchRoutes(app: FastifyInstance, deps: AppRouteDe
     return reply.send({ batch: updated });
   });
 
-  // PATCH /batches/:id/day (Master only)
+  // PATCH /batches/:id/day (Master only — syncs stay day across all active batches on the same truck)
   app.patch('/batches/:id/day', { preHandler: [authenticate, requireMaster] }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z.object({ dayNumber: z.number().int().min(1).max(5) }).safeParse(request.body);
     if (!parsed.success) return sendValidationError(reply, parsed.error);
 
+    const auth = request.auth!;
+    const [existing] = await db
+      .select()
+      .from(truckBatches)
+      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, auth.masterId)))
+      .limit(1);
+    if (!existing) return reply.code(404).send({ error: 'BATCH_NOT_FOUND' });
+
+    const normalizedPlate = (existing.truckPlate || '').replace(/\s+/g, '').toUpperCase();
+    if (normalizedPlate) {
+      await db
+        .update(truckBatches)
+        .set({ dayNumber: parsed.data.dayNumber })
+        .where(
+          and(
+            eq(truckBatches.masterId, auth.masterId),
+            eq(truckBatches.status, 'ACTIVE'),
+            sql`UPPER(REPLACE(${truckBatches.truckPlate}, ' ', '')) = ${normalizedPlate}`
+          )
+        );
+    }
+
     const [updated] = await db
       .update(truckBatches)
       .set({ dayNumber: parsed.data.dayNumber })
-      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, request.auth!.masterId)))
+      .where(and(eq(truckBatches.id, id), eq(truckBatches.masterId, auth.masterId)))
       .returning();
-    if (!updated) return reply.code(404).send({ error: 'BATCH_NOT_FOUND' });
 
     return reply.send({ batch: updated });
   });

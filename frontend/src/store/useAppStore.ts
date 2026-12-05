@@ -22,7 +22,7 @@ import {
 import { apiFetch, ApiError, clearCachedAuthToken } from '../services/api';
 import { getOrCreateDeviceFingerprint, sellerTokenStorage } from '../services/authStorage';
 import { BackendSyncPayload, mapSyncPayloadToStore } from '../services/syncMapper';
-import { normalizeTruckPlate } from '../utils/truckNcc';
+import { getPrimaryTruckBatch, normalizeTruckPlate } from '../utils/truckNcc';
 
 export interface AppState {
   // Session & RBAC
@@ -796,31 +796,34 @@ export const useAppStore = create<AppState>()(
 
       setBatchDay: (dayNumber) => {
         const clamped = Math.min(5, Math.max(1, Math.round(dayNumber)));
-        const batch = get().currentBatch;
-        if (!batch) return;
-        const prevDay = batch.dayNumber;
+        const state = get();
+        const allBatches = [state.currentBatch, ...state.historicalBatches].filter(
+          (b): b is TruckBatch => Boolean(b)
+        );
+        const primary =
+          getPrimaryTruckBatch(allBatches, state.currentBatch?.truckPlate) ?? state.currentBatch;
+        if (!primary) return;
+
+        const prevCurrent = state.currentBatch;
+        const prevHistorical = state.historicalBatches;
+        const plateKey = normalizeTruckPlate(primary.truckPlate);
+        const matchesTruck = (b: TruckBatch) =>
+          b.id === primary.id || (b.status === 'ACTIVE' && normalizeTruckPlate(b.truckPlate) === plateKey);
+
         set((s) => ({
           currentBatch:
-            s.currentBatch?.id === batch.id
+            s.currentBatch && matchesTruck(s.currentBatch)
               ? { ...s.currentBatch, dayNumber: clamped }
               : s.currentBatch,
           historicalBatches: s.historicalBatches.map((b) =>
-            b.id === batch.id ? { ...b, dayNumber: clamped } : b
+            matchesTruck(b) ? { ...b, dayNumber: clamped } : b
           ),
         }));
-        void apiFetch(`/batches/${batch.id}/day`, {
+        void apiFetch(`/batches/${primary.id}/day`, {
           method: 'PATCH',
           body: { dayNumber: clamped },
         }).catch(() => {
-          set((s) => ({
-            currentBatch:
-              s.currentBatch?.id === batch.id
-                ? { ...s.currentBatch, dayNumber: prevDay }
-                : s.currentBatch,
-            historicalBatches: s.historicalBatches.map((b) =>
-              b.id === batch.id ? { ...b, dayNumber: prevDay } : b
-            ),
-          }));
+          set({ currentBatch: prevCurrent, historicalBatches: prevHistorical });
         });
       },
 

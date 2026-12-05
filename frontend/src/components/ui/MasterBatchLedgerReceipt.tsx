@@ -28,6 +28,7 @@ import { BatchPurchaseCosts, DailyReconciliation, TruckBatch } from '../../types
 import {
   computeTruckNccGroups,
   deduplicateTruckDailyExpenses,
+  getEffectiveTruckDay,
   getNairobiDateKey,
   getShortBatchLabel,
   isNccExpense,
@@ -410,7 +411,10 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
   const uniqueTruckPlates = Array.from(
     new Set(targetBatches.map((b) => (b.truckPlate || '').trim()).filter(Boolean))
   ).join(', ');
-  const maxBatchDay = Math.max(1, ...targetBatches.map((b) => b.dayNumber || 1));
+  const effectiveTruckDay = getEffectiveTruckDay(
+    allKnownBatches,
+    isAllBatches ? undefined : primaryBatch.truckPlate
+  );
 
   // Projected remaining inventory revenue at baseline prices
   const projectedRemainingRevenue = remainingG1 * avgG1Price + remainingG2 * avgG2Price;
@@ -485,8 +489,8 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
             minimumFontScale={0.75}
           >
             {isAllBatches && targetBatches.length > 1
-              ? `ALL ACTIVE BATCHES (${targetBatches.length}) • TRUCK: ${uniqueTruckPlates || 'N/A'} • DAY ${maxBatchDay} OF 4`
-              : `BATCH #${primaryBatch.batchNumber} • TRUCK: ${primaryBatch.truckPlate} • DAY ${primaryBatch.dayNumber} OF 4`}
+              ? `ALL ACTIVE BATCHES (${targetBatches.length}) • TRUCK: ${uniqueTruckPlates || 'N/A'} • DAY ${effectiveTruckDay} OF 4`
+              : `BATCH #${primaryBatch.batchNumber} • TRUCK: ${primaryBatch.truckPlate} • DAY ${effectiveTruckDay} OF 4`}
           </Text>
 
           {availableDays.length > 0 && (

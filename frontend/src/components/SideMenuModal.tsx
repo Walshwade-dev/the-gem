@@ -22,8 +22,10 @@ import {
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { THEME } from '../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 import { ProduceGrade } from '../types';
+import { getEffectiveTruckDay } from '../utils/truckNcc';
 
 interface SideMenuModalProps {
   visible: boolean;
@@ -47,18 +49,37 @@ const PRESET_SAMPLE_PHOTOS = [
 
 export const SideMenuModal: React.FC<SideMenuModalProps> = ({ visible, onClose }) => {
   const insets = useSafeAreaInsets();
-  const { 
-    currentBatch, 
-    role, 
-    isDarkMode, 
-    toggleTheme, 
-    addBatchPhoto, 
+  const {
+    currentBatch,
+    historicalBatches,
+    role,
+    isDarkMode,
+    toggleTheme,
+    addBatchPhoto,
     currentUserPhone,
     currentUserName,
     masterName,
     logout,
-    lockdown 
-  } = useAppStore();
+    lockdown,
+  } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
+      role: s.role,
+      isDarkMode: s.isDarkMode,
+      toggleTheme: s.toggleTheme,
+      addBatchPhoto: s.addBatchPhoto,
+      currentUserPhone: s.currentUserPhone,
+      currentUserName: s.currentUserName,
+      masterName: s.masterName,
+      logout: s.logout,
+      lockdown: s.lockdown,
+    }))
+  );
+  const effectiveTruckDay = getEffectiveTruckDay(
+    [currentBatch, ...historicalBatches],
+    currentBatch?.truckPlate
+  );
 
   const effectiveMaster = masterName || (role === 'MERCHANT' ? currentUserName : '') || 'Master';
 
@@ -285,7 +306,7 @@ export const SideMenuModal: React.FC<SideMenuModalProps> = ({ visible, onClose }
               {currentBatch ? (
                 <>
                   <Text style={styles.stockNoticeText}>
-                    Stock: <Text style={[styles.boldText, isDarkMode && styles.textWhite]}>{currentBatch.truckPlate}</Text> • Day {currentBatch.dayNumber} of stay
+                    Stock: <Text style={[styles.boldText, isDarkMode && styles.textWhite]}>{currentBatch.truckPlate}</Text> • Day {effectiveTruckDay} of stay
                   </Text>
 
                   {/* Add Photo Expandable Form */}

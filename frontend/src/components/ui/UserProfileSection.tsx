@@ -25,6 +25,7 @@ import { THEME } from '../../constants/theme';
 import { confirmAndRevokeAssignment } from '../../utils/revokeAssignmentPrompt';
 import { useAppStore } from '../../store/useAppStore';
 import { CustomerCredit, CreditEntry } from '../../types';
+import { getPrimaryTruckBatch, getShortBatchLabel } from '../../utils/truckNcc';
 import {
   ensureSimSmsPermissions,
   listActiveSims,
@@ -57,6 +58,7 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = React.memo(
     customerCredits,
     allocations,
     currentBatch,
+    historicalBatches,
     merchantPolicyAccepted,
     merchantPolicyAcceptedAt,
     sellerPolicyAccepted,
@@ -92,6 +94,7 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = React.memo(
       customerCredits: s.customerCredits,
       allocations: s.allocations,
       currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
       merchantPolicyAccepted: s.merchantPolicyAccepted,
       merchantPolicyAcceptedAt: s.merchantPolicyAcceptedAt,
       sellerPolicyAccepted: s.sellerPolicyAccepted,
@@ -350,8 +353,18 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = React.memo(
     );
   };
 
+  const allKnownBatches = useMemo(
+    () => [currentBatch, ...historicalBatches],
+    [currentBatch, historicalBatches]
+  );
+  const primaryTruckBatch = useMemo(
+    () => getPrimaryTruckBatch(allKnownBatches, currentBatch?.truckPlate) ?? currentBatch ?? undefined,
+    [allKnownBatches, currentBatch]
+  );
+  const effectiveTruckDay = primaryTruckBatch?.dayNumber || currentBatch?.dayNumber || 1;
+
   const handleDaySelect = (day: number) => {
-    if (day === currentBatch?.dayNumber) return;
+    if (day === effectiveTruckDay) return;
     Alert.alert(
       `Set Truck Stay to Day ${day}?`,
       day === 1
@@ -880,12 +893,15 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = React.memo(
 
           <Text style={[styles.cardSubtitle, isDarkMode && styles.textSubtleDark]}>
             Wakulima Market limit: 4 days standard stay (Day 5 negotiated extension).
+            {primaryTruckBatch
+              ? ` Dictated by ${getShortBatchLabel(primaryTruckBatch)} (${primaryTruckBatch.initialGrade1Nets + primaryTruckBatch.initialGrade2Nets} nets • ${primaryTruckBatch.truckPlate}).`
+              : ''}
           </Text>
 
           {/* Day selection pills */}
           <View style={styles.daySelectorRow}>
             {[1, 2, 3, 4, 5].map((d) => {
-              const isActive = currentBatch.dayNumber === d;
+              const isActive = effectiveTruckDay === d;
               return (
                 <TouchableOpacity
                   key={d}
@@ -917,11 +933,11 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = React.memo(
           <View style={[styles.dayPolicyExplanation, isDarkMode && styles.nestedSubBoxDark]}>
             <Ionicons name="information-circle-outline" size={15} color={isDarkMode ? '#CFE9EC' : '#0891B2'} />
             <Text style={[styles.dayPolicyExplanationText, isDarkMode && styles.textMutedDark]}>
-              {currentBatch.dayNumber === 1
+              {effectiveTruckDay === 1
                 ? 'Currently on Day 1: Initial base County Cess applied with net count.'
-                : currentBatch.dayNumber === 5
+                : effectiveTruckDay === 5
                 ? 'Currently on Day 5: Negotiated extension with flat Ksh 1,000 demurrage.'
-                : `Currently on Day ${currentBatch.dayNumber} of 4: Flat Ksh 1,000 daily fee (No net recount by inspectors).`}
+                : `Currently on Day ${effectiveTruckDay} of 4: Flat Ksh 1,000 daily fee (No net recount by inspectors).`}
             </Text>
           </View>
         </View>
