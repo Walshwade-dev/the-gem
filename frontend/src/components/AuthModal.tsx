@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { THEME } from '../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 import { UserRole } from '../types';
 
@@ -66,7 +67,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     verifySellerOtp, 
     currentBatch,
     isDarkMode 
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      role: s.role,
+      requestSellerOtp: s.requestSellerOtp,
+      verifySellerOtp: s.verifySellerOtp,
+      currentBatch: s.currentBatch,
+      isDarkMode: s.isDarkMode,
+    }))
+  );
 
   const [selectedRole, setSelectedRole] = useState<UserRole>(initialRole);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('seller-juma');

@@ -18,6 +18,9 @@ if (OriginalText && !(OriginalText as { __gemZoomWrapped?: boolean }).__gemZoomW
     const scale = React.useContext(TextScaleContext);
 
     if (!scale || Math.abs(scale - 1) < 0.01) {
+      if (ref == null) {
+        return React.createElement(OriginalText, props);
+      }
       return React.createElement(OriginalText, { ...props, ref });
     }
 

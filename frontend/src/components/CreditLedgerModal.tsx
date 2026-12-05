@@ -16,6 +16,7 @@ import {
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { THEME } from '../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 import { maskPhoneNumber } from '../services/security';
 
@@ -34,7 +35,18 @@ export const CreditLedgerModal: React.FC<CreditLedgerModalProps> = ({ visible, o
     currentUserName,
     masterName,
     isDarkMode 
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      customerCredits: s.customerCredits,
+      recordCreditRepayment: s.recordCreditRepayment,
+      approveCreditSale: s.approveCreditSale,
+      rejectCreditSale: s.rejectCreditSale,
+      role: s.role,
+      currentUserName: s.currentUserName,
+      masterName: s.masterName,
+      isDarkMode: s.isDarkMode,
+    }))
+  );
 
   const effectiveMaster = masterName || (role === 'MERCHANT' ? currentUserName : '') || 'Master';
 

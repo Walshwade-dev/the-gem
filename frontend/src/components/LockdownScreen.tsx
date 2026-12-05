@@ -14,10 +14,16 @@ import {
 } from 'react-native';
 import { MaterialCommunityIcons, Ionicons } from '@expo/vector-icons';
 import { THEME } from '../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 
 export const LockdownScreen: React.FC = () => {
-  const { lockdownReason, unlock } = useAppStore();
+  const { lockdownReason, unlock } = useAppStore(
+    useShallow((s) => ({
+      lockdownReason: s.lockdownReason,
+      unlock: s.unlock,
+    }))
+  );
   const [masterKey, setMasterKey] = useState<string>('');
 
   const handleUnlock = async () => {

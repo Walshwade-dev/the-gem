@@ -16,7 +16,7 @@ interface HeaderProps {
   onOpenNotifications?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({
+export const Header: React.FC<HeaderProps> = React.memo(({
   onOpenCreditLedger,
   onOpenNotifications,
 }) => {
@@ -98,7 +98,7 @@ export const Header: React.FC<HeaderProps> = ({
       {isDarkMode && <View pointerEvents="none" style={styles.darkBottomBorderArc} />}
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {

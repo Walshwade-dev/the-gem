@@ -82,7 +82,6 @@ function MainScreen() {
     sales,
     currentBatch,
     historicalBatches,
-    expenses,
     customerCredits,
     batchProducts,
     deleteBatchProduct,
@@ -102,7 +101,6 @@ function MainScreen() {
       sales: s.sales,
       currentBatch: s.currentBatch,
       historicalBatches: s.historicalBatches,
-      expenses: s.expenses,
       customerCredits: s.customerCredits,
       batchProducts: s.batchProducts,
       deleteBatchProduct: s.deleteBatchProduct,
@@ -188,6 +186,72 @@ function MainScreen() {
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   }, []);
 
+  const handleOpenCreditLedger = React.useCallback(() => {
+    navigateToTab('credits');
+    setLedgerSubTab('credit_records');
+  }, [navigateToTab]);
+
+  const handleOpenNotifications = React.useCallback(() => {
+    setShowNotifications(true);
+  }, []);
+
+  const handleOpenNewBatchFromSales = React.useCallback(() => {
+    navigateToTab('catalog');
+    setBatchModalInitialMode('add');
+    setShowBatchProduceModal(true);
+  }, [navigateToTab]);
+
+  const handleOpenReconciliation = React.useCallback(() => {
+    setShowReconciliation(true);
+  }, []);
+
+  const handleOpenExpensesModal = React.useCallback(() => {
+    setShowExpensesLabor(true);
+  }, []);
+
+  const handleNavigateToCatalog = React.useCallback(() => {
+    navigateToTab('catalog');
+  }, [navigateToTab]);
+
+  const handleOpenSellerFromProfile = React.useCallback(() => {
+    const state = useAppStore.getState();
+    const hasStock =
+      state.currentBatch &&
+      ((state.currentBatch.remainingGrade1Nets || 0) > 0 ||
+        (state.currentBatch.remainingGrade2Nets || 0) > 0);
+    if (!hasStock) {
+      Alert.alert(
+        '⚠️ No Stock Added',
+        'Please add stock in the Products catalog first before assigning stock to sales staff.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Go to Products',
+            onPress: () => {
+              navigateToTab('catalog');
+            },
+          },
+        ]
+      );
+      return;
+    }
+    setShowSellerManagement(true);
+  }, [navigateToTab]);
+
+  const handleLogout = React.useCallback(() => {
+    void useAppStore.getState().logout();
+  }, []);
+
+  const handleBottomTabChange = React.useCallback(
+    (tab: MainAppTab) => {
+      if (tab === 'sales' && useAppStore.getState().role === 'MERCHANT') {
+        setHasSelectedSalesBatch(false);
+      }
+      navigateToTab(tab);
+    },
+    [navigateToTab]
+  );
+
   useSimSmsGateway();
 
   // Keep Android M-Pesa / Pochi la Biashara SMS listener active across all screens
@@ -223,7 +287,7 @@ function MainScreen() {
     if (!isAuthenticated) return;
     const interval = setInterval(() => {
       syncFromServer();
-    }, 30000);
+    }, 60000);
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         syncFromServer();
@@ -393,11 +457,8 @@ function MainScreen() {
       <View style={[styles.mobileShell, isDarkMode && styles.mobileShellDark]}>
         {/* 1. Brand Header (Clean Top Bar with Faceted Onion Identity) */}
         <Header 
-          onOpenCreditLedger={() => {
-            navigateToTab('credits');
-            setLedgerSubTab('credit_records');
-          }}
-          onOpenNotifications={() => setShowNotifications(true)}
+          onOpenCreditLedger={handleOpenCreditLedger}
+          onOpenNotifications={handleOpenNotifications}
         />
 
         {/* Global Status & Feedback Alert (From Reference Sheet) */}
@@ -572,11 +633,7 @@ function MainScreen() {
 
               {/* 2. Active Truck Batch & Current Stock Card */}
               <BatchOverviewCard 
-                onOpenNewBatchModal={() => {
-                  navigateToTab('catalog');
-                  setBatchModalInitialMode('add');
-                  setShowBatchProduceModal(true);
-                }}
+                onOpenNewBatchModal={handleOpenNewBatchFromSales}
               />
 
               {/* Only show sales operations when an active product stock batch exists in products */}
@@ -1576,16 +1633,16 @@ function MainScreen() {
                     <MasterBatchLedgerReceipt
                       isDarkMode={isDarkMode}
                       selectedBatchId={selectedLedgerBatchId === 'ALL' ? 'ALL' : ledgerBatch?.id}
-                      onEditMarketExpenses={() => setShowExpensesLabor(true)}
+                      onEditMarketExpenses={handleOpenExpensesModal}
                     />
                   )}
 
                   {/* Today's Cash & M-Pesa Drawer */}
                   <FinancialSummaryCard
                     selectedBatchId={selectedLedgerBatchId === 'ALL' ? 'ALL' : ledgerBatch?.id}
-                    onOpenReconciliation={() => setShowReconciliation(true)}
-                    onOpenExpensesModal={() => setShowExpensesLabor(true)}
-                    onOpenLaborModal={() => setShowExpensesLabor(true)}
+                    onOpenReconciliation={handleOpenReconciliation}
+                    onOpenExpensesModal={handleOpenExpensesModal}
+                    onOpenLaborModal={handleOpenExpensesModal}
                   />
 
                   {/* Dispatch Report (below Today's Drawer after all figures are reviewed) */}
@@ -1629,37 +1686,9 @@ function MainScreen() {
               </View>
 
               <UserProfileSection
-                onOpenCreditLedger={() => {
-                  navigateToTab('credits');
-                  setLedgerSubTab('credit_records');
-                }}
-                onOpenSellerModal={() => {
-                  const state = useAppStore.getState();
-                  const hasStock = state.currentBatch && (
-                    (state.currentBatch.remainingGrade1Nets || 0) > 0 || 
-                    (state.currentBatch.remainingGrade2Nets || 0) > 0
-                  );
-                  if (!hasStock) {
-                    Alert.alert(
-                      '⚠️ No Stock Added',
-                      'Please add stock in the Products catalog first before assigning stock to sales staff.',
-                      [
-                        { text: 'Cancel', style: 'cancel' },
-                        { 
-                          text: 'Go to Products', 
-                          onPress: () => {
-                            navigateToTab('catalog');
-                          } 
-                        }
-                      ]
-                    );
-                    return;
-                  }
-                  setShowSellerManagement(true);
-                }}
-                onLogout={() => {
-                  useAppStore.getState().logout();
-                }}
+                onOpenCreditLedger={handleOpenCreditLedger}
+                onOpenSellerModal={handleOpenSellerFromProfile}
+                onLogout={handleLogout}
                 isDarkMode={isDarkMode}
               />
             </View>
@@ -1671,12 +1700,7 @@ function MainScreen() {
         {/* Floating Liquid Glass Bottom Navigation Dock */}
         <LiquidGlassBottomBar
           activeTab={activeNavTab}
-          onTabChange={(tab) => {
-            if (tab === 'sales' && role === 'MERCHANT') {
-              setHasSelectedSalesBatch(false);
-            }
-            navigateToTab(tab);
-          }}
+          onTabChange={handleBottomTabChange}
           isDarkMode={isDarkMode}
           creditBadgeCount={pendingCreditRequests.length}
         />

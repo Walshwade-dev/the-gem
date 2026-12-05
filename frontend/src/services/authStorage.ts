@@ -52,20 +52,33 @@ export interface SellerSessionTokens {
   deviceFingerprint: string;
 }
 
+let memorySellerTokens: SellerSessionTokens | null | undefined;
+
 export const sellerTokenStorage = {
   async get(): Promise<SellerSessionTokens | null> {
+    if (memorySellerTokens !== undefined) {
+      return memorySellerTokens;
+    }
     const raw = await getItem(SELLER_SESSION_KEY);
-    if (!raw) return null;
+    if (!raw) {
+      memorySellerTokens = null;
+      return null;
+    }
     try {
-      return JSON.parse(raw) as SellerSessionTokens;
+      const parsed = JSON.parse(raw) as SellerSessionTokens;
+      memorySellerTokens = parsed;
+      return parsed;
     } catch {
+      memorySellerTokens = null;
       return null;
     }
   },
   async set(tokens: SellerSessionTokens): Promise<void> {
+    memorySellerTokens = tokens;
     await setItem(SELLER_SESSION_KEY, JSON.stringify(tokens));
   },
   async clear(): Promise<void> {
+    memorySellerTokens = null;
     await deleteItem(SELLER_SESSION_KEY);
   },
 };

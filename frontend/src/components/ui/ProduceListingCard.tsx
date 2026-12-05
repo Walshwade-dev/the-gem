@@ -34,7 +34,7 @@ interface ProduceListingCardProps {
   isDarkMode?: boolean;
 }
 
-export const ProduceListingCard: React.FC<ProduceListingCardProps> = ({
+export const ProduceListingCard: React.FC<ProduceListingCardProps> = React.memo(({
   item,
   onQuickLog,
   onDeleteProduct,
@@ -264,7 +264,7 @@ export const ProduceListingCard: React.FC<ProduceListingCardProps> = ({
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   card: {

@@ -41,7 +41,7 @@ interface DailyClosureReceiptProps {
   isDarkMode?: boolean;
 }
 
-export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
+export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = React.memo(({
   reconciliation,
   isDarkMode = false,
 }) => {
@@ -1219,7 +1219,7 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = ({
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   outerWrapper: {

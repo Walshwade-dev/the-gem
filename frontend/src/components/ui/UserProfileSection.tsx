@@ -39,7 +39,7 @@ interface UserProfileSectionProps {
   isDarkMode?: boolean;
 }
 
-export const UserProfileSection: React.FC<UserProfileSectionProps> = ({
+export const UserProfileSection: React.FC<UserProfileSectionProps> = React.memo(({
   onOpenCreditLedger,
   onOpenSellerModal,
   onLogout,
@@ -1864,7 +1864,7 @@ export const UserProfileSection: React.FC<UserProfileSectionProps> = ({
       </Modal>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {

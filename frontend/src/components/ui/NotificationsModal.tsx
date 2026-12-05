@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { THEME } from '../../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/useAppStore';
 import { StaffActivityLog } from '../../types';
 
@@ -44,7 +45,18 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     activityLogs,
     stockDiscrepancyAlerts,
     resolveStockDiscrepancy,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      customerCredits: s.customerCredits,
+      currentBatch: s.currentBatch,
+      reconciliations: s.reconciliations,
+      creditRepayments: s.creditRepayments,
+      role: s.role,
+      activityLogs: s.activityLogs,
+      stockDiscrepancyAlerts: s.stockDiscrepancyAlerts,
+      resolveStockDiscrepancy: s.resolveStockDiscrepancy,
+    }))
+  );
 
   const [activeTab, setActiveTab] = useState<'ALERTS' | 'AUDIT_LOG'>('ALERTS');
   const isMerchant = role === 'MERCHANT';

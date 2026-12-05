@@ -24,7 +24,7 @@ interface FinancialSummaryCardProps {
   onOpenLaborModal: () => void;
 }
 
-export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
+export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = React.memo(({
   selectedBatchId,
   onOpenExpensesModal,
   onOpenLaborModal
@@ -199,7 +199,7 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = ({
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   card: {

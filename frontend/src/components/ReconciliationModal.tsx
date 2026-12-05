@@ -16,6 +16,7 @@ import {
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { THEME } from '../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 import { DailyClosureReceipt } from './ui/DailyClosureReceipt';
 import { DailyReconciliation } from '../types';
@@ -26,7 +27,12 @@ interface ReconciliationModalProps {
 }
 
 export const ReconciliationModal: React.FC<ReconciliationModalProps> = ({ visible, onClose }) => {
-  const { currentBatch, performCobReconciliation } = useAppStore();
+  const { currentBatch, performCobReconciliation } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      performCobReconciliation: s.performCobReconciliation,
+    }))
+  );
 
   const [physicalG1, setPhysicalG1] = useState<string>(
     currentBatch ? currentBatch.remainingGrade1Nets.toString() : '0'

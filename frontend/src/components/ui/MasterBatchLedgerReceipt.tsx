@@ -42,7 +42,7 @@ interface MasterBatchLedgerReceiptProps {
   onEditMarketExpenses?: () => void;
 }
 
-export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> = ({
+export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> = React.memo(({
   isDarkMode = false,
   selectedBatchId,
   onEditMarketExpenses,
@@ -1198,7 +1198,7 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
       </Modal>
     </View>
   );
-};
+});
 
 /**
  * Standalone Dispatch Report Card rendered below Today's Drawer so reports
@@ -1207,7 +1207,7 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
 export const BatchDispatchReportCard: React.FC<{
   isDarkMode?: boolean;
   selectedBatchId?: string;
-}> = ({ isDarkMode = false, selectedBatchId }) => {
+}> = React.memo(({ isDarkMode = false, selectedBatchId }) => {
   const {
     currentBatch: storeCurrentBatch,
     historicalBatches,
@@ -1414,7 +1414,7 @@ export const BatchDispatchReportCard: React.FC<{
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   wrapper: {

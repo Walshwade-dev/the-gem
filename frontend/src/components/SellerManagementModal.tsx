@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { THEME } from '../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 import { confirmAndRevokeAssignment } from '../utils/revokeAssignmentPrompt';
 import { normalizeKenyaE164, sendDirectSimSms } from '../hooks/useSimSmsGateway';
@@ -45,7 +46,20 @@ export const SellerManagementModal: React.FC<SellerManagementModalProps> = ({
     simSmsGatewayEnabled,
     selectedSimSubId,
     incrementSimSmsSent,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      allocations: s.allocations,
+      allocateStockToSeller: s.allocateStockToSeller,
+      revokeSellerAssignment: s.revokeSellerAssignment,
+      generateSellerInviteCode: s.generateSellerInviteCode,
+      isDarkMode: s.isDarkMode,
+      storeName: s.storeName,
+      simSmsGatewayEnabled: s.simSmsGatewayEnabled,
+      selectedSimSubId: s.selectedSimSubId,
+      incrementSimSmsSent: s.incrementSimSmsSent,
+    }))
+  );
 
   const unassignedG1 = currentBatch?.unassignedGrade1Nets ?? currentBatch?.remainingGrade1Nets ?? 0;
   const unassignedG2 = currentBatch?.unassignedGrade2Nets ?? currentBatch?.remainingGrade2Nets ?? 0;

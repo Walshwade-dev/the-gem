@@ -35,7 +35,7 @@ import {
   buildThankYouReceiptSms,
 } from '../utils/smsTemplates';
 
-export const SalesLogger: React.FC = () => {
+export const SalesLogger: React.FC = React.memo(() => {
   const { 
     currentBatch, 
     batchProducts, 
@@ -1527,7 +1527,7 @@ export const SalesLogger: React.FC = () => {
       </View>
     </KeyboardAvoidingView>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {

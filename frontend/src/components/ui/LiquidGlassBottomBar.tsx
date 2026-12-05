@@ -4,13 +4,25 @@
 // ============================================================================
 
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated, Easing } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { THEME } from '../../constants/theme';
 import { TextScaleContext } from '../../utils/setupTextZoom';
 
 export type MainAppTab = 'sales' | 'catalog' | 'credits' | 'profile';
+
+const BOTTOM_TABS: {
+  id: MainAppTab;
+  label: string;
+  icon: keyof typeof Ionicons.glyphMap;
+  activeIcon: keyof typeof Ionicons.glyphMap;
+}[] = [
+  { id: 'sales', label: 'Sales', icon: 'flash-outline', activeIcon: 'flash' },
+  { id: 'catalog', label: 'Products', icon: 'cube-outline', activeIcon: 'cube' },
+  { id: 'credits', label: 'Ledger', icon: 'book-outline', activeIcon: 'book' },
+  { id: 'profile', label: 'Profile', icon: 'person-circle-outline', activeIcon: 'person-circle' },
+];
 
 interface LiquidGlassBottomBarProps {
   activeTab: MainAppTab;
@@ -19,20 +31,14 @@ interface LiquidGlassBottomBarProps {
   creditBadgeCount?: number;
 }
 
-export const LiquidGlassBottomBar: React.FC<LiquidGlassBottomBarProps> = ({
+export const LiquidGlassBottomBar: React.FC<LiquidGlassBottomBarProps> = React.memo(({
   activeTab,
   onTabChange,
   isDarkMode = false,
   creditBadgeCount = 0,
 }) => {
   const insets = useSafeAreaInsets();
-
-  const tabs: { id: MainAppTab; label: string; icon: keyof typeof Ionicons.glyphMap; activeIcon: keyof typeof Ionicons.glyphMap }[] = [
-    { id: 'sales', label: 'Sales', icon: 'flash-outline', activeIcon: 'flash' },
-    { id: 'catalog', label: 'Products', icon: 'cube-outline', activeIcon: 'cube' },
-    { id: 'credits', label: 'Ledger', icon: 'book-outline', activeIcon: 'book' },
-    { id: 'profile', label: 'Profile', icon: 'person-circle-outline', activeIcon: 'person-circle' },
-  ];
+  const tabs = BOTTOM_TABS;
 
   const [dockWidth, setDockWidth] = useState(0);
   const [visualTab, setVisualTab] = useState<MainAppTab>(activeTab);
@@ -44,17 +50,18 @@ export const LiquidGlassBottomBar: React.FC<LiquidGlassBottomBarProps> = ({
   }, [activeTab]);
 
   useEffect(() => {
-    Animated.spring(slideAnim, {
+    Animated.timing(slideAnim, {
       toValue: activeIndex,
-      tension: 95,
-      friction: 12,
+      duration: 140,
+      easing: Easing.out(Easing.cubic),
       useNativeDriver: true,
     }).start();
   }, [activeIndex, slideAnim]);
 
   const handleTabPress = (tab: { id: MainAppTab; label: string }) => {
+    if (tab.id === visualTab) return;
     setVisualTab(tab.id);
-    React.startTransition(() => {
+    requestAnimationFrame(() => {
       onTabChange(tab.id);
     });
   };
@@ -132,7 +139,7 @@ export const LiquidGlassBottomBar: React.FC<LiquidGlassBottomBarProps> = ({
       </TextScaleContext.Provider>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   outerContainer: {

@@ -39,7 +39,7 @@ interface CreditRecordsViewProps {
   isDarkMode?: boolean;
 }
 
-export const CreditRecordsView: React.FC<CreditRecordsViewProps> = ({
+export const CreditRecordsView: React.FC<CreditRecordsViewProps> = React.memo(({
   isDarkMode = false,
 }) => {
   const {
@@ -1142,7 +1142,7 @@ export const CreditRecordsView: React.FC<CreditRecordsViewProps> = ({
       </Modal>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {

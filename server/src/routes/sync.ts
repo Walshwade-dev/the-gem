@@ -1,5 +1,5 @@
 import { FastifyInstance } from 'fastify';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import {
   assignmentDailyAcknowledgments,
   auditEvents,
@@ -26,12 +26,6 @@ import {
 } from '../db/schema.js';
 import { createAuthMiddleware } from '../auth/middleware.js';
 import { getNairobiBusinessDate } from '../utils/time.js';
-import {
-  getAssignmentAvailableNominalGrams,
-  getAssignmentInitialNominalGrams,
-  getBatchPoolNominalGrams,
-  getBatchTotalRemainingNominalGrams,
-} from '../services/stockLedger.js';
 import { AppRouteDeps } from './types.js';
 
 export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDeps) {
@@ -69,6 +63,8 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
       activeLockdownRows,
       securityEventRows,
       auditEventRows,
+      batchStockAggRes,
+      assignmentStockAggRes,
     ] = await Promise.all([
       db.select().from(masters).where(eq(masters.id, auth.masterId)).limit(1),
       db
@@ -240,6 +236,27 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
         )
         .orderBy(desc(auditEvents.serverTime))
         .limit(60),
+      db.execute(sql`
+        SELECT
+          batch_id,
+          grade,
+          COALESCE(SUM(delta_nominal_grams) FILTER (WHERE assignment_id IS NULL), 0)::int AS pool_grams,
+          COALESCE(SUM(delta_nominal_grams), 0)::int AS total_grams
+        FROM stock_movements
+        WHERE master_id = ${auth.masterId}
+        GROUP BY batch_id, grade
+      `),
+      db.execute(sql`
+        SELECT
+          assignment_id,
+          grade,
+          COALESCE(SUM(delta_nominal_grams) FILTER (WHERE movement_type IN ('ALLOCATE', 'TOPUP')), 0)::int AS initial_grams,
+          COALESCE(SUM(delta_nominal_grams), 0)::int AS available_grams
+        FROM stock_movements
+        WHERE master_id = ${auth.masterId}
+          AND assignment_id IS NOT NULL
+        GROUP BY assignment_id, grade
+      `),
     ]);
 
     const [master] = masterRows;
@@ -255,47 +272,55 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
     const activeAssignmentsRaw = assignmentsRaw.filter((a) => !deletedBatchIds.has(a.batchId));
     const activeProductRows = productRows.filter((p) => !deletedBatchIds.has(p.batchId));
 
-    const [batches, assignments] = await Promise.all([
-      Promise.all(
-        activeBatchesRaw.map(async (b) => {
-          const [poolG1, poolG2, totalRemainingG1, totalRemainingG2] = await Promise.all([
-            getBatchPoolNominalGrams(db, b.id, 'GRADE_1'),
-            getBatchPoolNominalGrams(db, b.id, 'GRADE_2'),
-            getBatchTotalRemainingNominalGrams(db, b.id, 'GRADE_1'),
-            getBatchTotalRemainingNominalGrams(db, b.id, 'GRADE_2'),
-          ]);
-          return {
-            ...(auth.role === 'MERCHANT' ? b : { ...b, purchaseCosts: null }),
-            poolGrade1NominalGrams: poolG1,
-            poolGrade2NominalGrams: poolG2,
-            totalRemainingGrade1NominalGrams: totalRemainingG1,
-            totalRemainingGrade2NominalGrams: totalRemainingG2,
-          };
-        })
-      ),
-      Promise.all(
-        activeAssignmentsRaw.map(async (a) => {
-          const [
-            initialGrade1NominalGrams,
-            initialGrade2NominalGrams,
-            availableGrade1NominalGrams,
-            availableGrade2NominalGrams,
-          ] = await Promise.all([
-            getAssignmentInitialNominalGrams(db, a.id, 'GRADE_1'),
-            getAssignmentInitialNominalGrams(db, a.id, 'GRADE_2'),
-            getAssignmentAvailableNominalGrams(db, a.id, 'GRADE_1'),
-            getAssignmentAvailableNominalGrams(db, a.id, 'GRADE_2'),
-          ]);
-          return {
-            ...a,
-            initialGrade1NominalGrams,
-            initialGrade2NominalGrams,
-            availableGrade1NominalGrams,
-            availableGrade2NominalGrams,
-          };
-        })
-      ),
-    ]);
+    const batchStockMap = new Map<string, { pool: number; total: number }>();
+    for (const row of batchStockAggRes.rows as Array<{
+      batch_id: string;
+      grade: string;
+      pool_grams: number;
+      total_grams: number;
+    }>) {
+      batchStockMap.set(`${row.batch_id}:${row.grade}`, {
+        pool: Number(row.pool_grams ?? 0),
+        total: Math.max(0, Number(row.total_grams ?? 0)),
+      });
+    }
+
+    const assignmentStockMap = new Map<string, { initial: number; available: number }>();
+    for (const row of assignmentStockAggRes.rows as Array<{
+      assignment_id: string;
+      grade: string;
+      initial_grams: number;
+      available_grams: number;
+    }>) {
+      assignmentStockMap.set(`${row.assignment_id}:${row.grade}`, {
+        initial: Math.max(0, Number(row.initial_grams ?? 0)),
+        available: Number(row.available_grams ?? 0),
+      });
+    }
+
+    const batches = activeBatchesRaw.map((b) => {
+      const g1 = batchStockMap.get(`${b.id}:GRADE_1`) ?? { pool: 0, total: 0 };
+      const g2 = batchStockMap.get(`${b.id}:GRADE_2`) ?? { pool: 0, total: 0 };
+      return {
+        ...(auth.role === 'MERCHANT' ? b : { ...b, purchaseCosts: null }),
+        poolGrade1NominalGrams: g1.pool,
+        poolGrade2NominalGrams: g2.pool,
+        totalRemainingGrade1NominalGrams: g1.total,
+        totalRemainingGrade2NominalGrams: g2.total,
+      };
+    });
+
+    const assignments = activeAssignmentsRaw.map((a) => {
+      const g1 = assignmentStockMap.get(`${a.id}:GRADE_1`) ?? { initial: 0, available: 0 };
+      const g2 = assignmentStockMap.get(`${a.id}:GRADE_2`) ?? { initial: 0, available: 0 };
+      return {
+        ...a,
+        initialGrade1NominalGrams: g1.initial,
+        initialGrade2NominalGrams: g2.initial,
+        availableGrade1NominalGrams: g1.available,
+        availableGrade2NominalGrams: g2.available,
+      };
+    });
 
     return reply.send({
       serverTime: new Date().toISOString(),

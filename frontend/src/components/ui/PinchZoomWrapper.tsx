@@ -28,13 +28,12 @@ function getTouchDistance(touches: ReadonlyArray<{ pageX: number; pageY: number 
  * Single-finger taps and scrolling pass straight through untouched.
  */
 export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) => {
-  const uiTextScale = useAppStore((s) => s.uiTextScale);
   const setUiTextScale = useAppStore((s) => s.setUiTextScale);
 
   const startDistRef = useRef<number>(0);
   const startScaleRef = useRef<number>(1);
-  const currentScaleRef = useRef<number>(uiTextScale);
-  currentScaleRef.current = uiTextScale;
+  const currentScaleRef = useRef<number>(useAppStore.getState().uiTextScale || 1);
+  const lastUpdateAtRef = useRef<number>(0);
 
   const panResponder = useMemo(
     () =>
@@ -45,13 +44,15 @@ export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) 
         onMoveShouldSetPanResponderCapture: (evt) => evt.nativeEvent.touches.length === 2,
         onPanResponderTerminationRequest: (evt) => evt.nativeEvent.touches.length < 2,
         onPanResponderGrant: (evt) => {
+          const liveScale = useAppStore.getState().uiTextScale || 1;
+          currentScaleRef.current = liveScale;
           if (evt.nativeEvent.touches.length === 2) {
             emitZoomVis('start');
           }
           const dist = getTouchDistance(evt.nativeEvent.touches);
           if (dist > 0) {
             startDistRef.current = dist;
-            startScaleRef.current = currentScaleRef.current;
+            startScaleRef.current = liveScale;
           }
         },
         onPanResponderMove: (evt) => {
@@ -60,12 +61,16 @@ export const PinchZoomWrapper: React.FC<PinchZoomWrapperProps> = ({ children }) 
           const dist = getTouchDistance(evt.nativeEvent.touches);
           if (startDistRef.current <= 0) {
             startDistRef.current = dist;
-            startScaleRef.current = currentScaleRef.current;
+            startScaleRef.current = useAppStore.getState().uiTextScale || 1;
             return;
           }
+          const now = Date.now();
+          if (now - lastUpdateAtRef.current < 50) return;
           const raw = startScaleRef.current * (dist / startDistRef.current);
           const stepped = Math.round(raw * 20) / 20;
           if (Math.abs(stepped - currentScaleRef.current) >= 0.05) {
+            lastUpdateAtRef.current = now;
+            currentScaleRef.current = stepped;
             setUiTextScale(stepped);
           }
         },

@@ -24,6 +24,7 @@ import {
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { THEME } from '../../constants/theme';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/useAppStore';
 import { BatchProduct, ProduceGrade } from '../../types';
 import { ImageLightboxModal, LightboxImageItem } from './ImageLightboxModal';
@@ -50,12 +51,12 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
   initialMode = 'view',
   batchId = null,
 }) => {
-  const { 
+  const {
     currentBatch: storeCurrentBatch,
     historicalBatches,
-    role, 
-    batchProducts: allBatchProducts, 
-    addBatchProduct, 
+    role,
+    batchProducts: allBatchProducts,
+    addBatchProduct,
     deleteBatchProduct,
     deleteBatch,
     createProductAndBatch,
@@ -64,7 +65,23 @@ export const BatchProduceModal: React.FC<BatchProduceModalProps> = ({
     updateBatchProduct,
     acceptedPaymentModes,
     pochiPhoneNumber,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      currentBatch: s.currentBatch,
+      historicalBatches: s.historicalBatches,
+      role: s.role,
+      batchProducts: s.batchProducts,
+      addBatchProduct: s.addBatchProduct,
+      deleteBatchProduct: s.deleteBatchProduct,
+      deleteBatch: s.deleteBatch,
+      createProductAndBatch: s.createProductAndBatch,
+      updateBatchPricing: s.updateBatchPricing,
+      updateBatchDetails: s.updateBatchDetails,
+      updateBatchProduct: s.updateBatchProduct,
+      acceptedPaymentModes: s.acceptedPaymentModes,
+      pochiPhoneNumber: s.pochiPhoneNumber,
+    }))
+  );
 
   const currentBatch =
     (batchId

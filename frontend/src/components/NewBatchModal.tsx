@@ -25,7 +25,7 @@ interface NewBatchModalProps {
 }
 
 export const NewBatchModal: React.FC<NewBatchModalProps> = ({ visible, onClose }) => {
-  const { createBatch } = useAppStore();
+  const createBatch = useAppStore((s) => s.createBatch);
 
   const [truckPlate, setTruckPlate] = useState<string>('KDG 582C');
   const [selectedRegionId, setSelectedRegionId] = useState<string>('TZ-NORTH');

@@ -15,7 +15,7 @@ interface BatchOverviewCardProps {
   onOpenNewBatchModal?: () => void;
 }
 
-export const BatchOverviewCard: React.FC<BatchOverviewCardProps> = ({ 
+export const BatchOverviewCard: React.FC<BatchOverviewCardProps> = React.memo(({ 
   onOpenNewBatchModal 
 }) => {
   const { currentBatch, role, allocations, currentUserId, currentUserName, isDarkMode, batchProducts, revokeSellerAssignment } = useAppStore(
@@ -265,7 +265,7 @@ export const BatchOverviewCard: React.FC<BatchOverviewCardProps> = ({
       )}
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   card: {

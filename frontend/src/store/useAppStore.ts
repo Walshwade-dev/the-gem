@@ -19,7 +19,7 @@ import {
   TruckBatch,
   UserRole,
 } from '../types';
-import { apiFetch, ApiError } from '../services/api';
+import { apiFetch, ApiError, clearCachedAuthToken } from '../services/api';
 import { getOrCreateDeviceFingerprint, sellerTokenStorage } from '../services/authStorage';
 import { BackendSyncPayload, mapSyncPayloadToStore } from '../services/syncMapper';
 import { normalizeTruckPlate } from '../utils/truckNcc';
@@ -376,6 +376,8 @@ function formatReadableBatchNumber(origin: string, onionType?: string, date = ne
   return `${originPart}-${datePart}-${typePart}`;
 }
 
+let lastSyncSliceJson: Record<string, string> = {};
+
 export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
@@ -492,15 +494,29 @@ export const useAppStore = create<AppState>()(
               const nextHistoricalBatches = nextCurrentBatch
                 ? allMapped.filter((b) => b.id !== nextCurrentBatch.id)
                 : mapped.historicalBatches;
-              set({
+              const nextSlices: Record<string, unknown> = {
                 ...mapped,
                 selectedBatchId: nextCurrentBatch?.id ?? null,
                 currentBatch: nextCurrentBatch,
                 historicalBatches: nextHistoricalBatches,
-                isAuthenticated: true,
-                isSyncing: false,
-                lastSyncError: undefined,
-              });
+              };
+
+              const curState = get();
+              const patch: Partial<AppState> & Record<string, unknown> = {};
+              for (const [key, val] of Object.entries(nextSlices)) {
+                const json = JSON.stringify(val);
+                if (lastSyncSliceJson[key] !== json) {
+                  lastSyncSliceJson[key] = json;
+                  patch[key] = val;
+                }
+              }
+              if (!curState.isAuthenticated) patch.isAuthenticated = true;
+              if (curState.isSyncing) patch.isSyncing = false;
+              if (curState.lastSyncError !== undefined) patch.lastSyncError = undefined;
+
+              if (Object.keys(patch).length > 0) {
+                set(patch);
+              }
               return true;
             } catch (err) {
               const msg = err instanceof Error ? err.message : 'Sync failed';
@@ -687,6 +703,8 @@ export const useAppStore = create<AppState>()(
         } catch {
           // ignore
         }
+        clearCachedAuthToken();
+        lastSyncSliceJson = {};
         await sellerTokenStorage.clear();
         set({
           isAuthenticated: false,
@@ -749,13 +767,31 @@ export const useAppStore = create<AppState>()(
       },
 
       updateBatchPurchaseCosts: async (costs) => {
-        const batch = get().currentBatch;
+        const state = get();
+        const batch = state.currentBatch;
         if (!batch) return;
-        await apiFetch(`/batches/${batch.id}/purchase-costs`, {
-          method: 'PATCH',
-          body: { purchaseCosts: { ...(batch.purchaseCosts ?? {}), ...costs } },
-        });
-        await get().syncFromServer();
+        const prevCurrent = state.currentBatch;
+        const prevHistorical = state.historicalBatches;
+        const nextCosts = { ...(batch.purchaseCosts ?? {}), ...costs };
+        set((s) => ({
+          currentBatch:
+            s.currentBatch?.id === batch.id
+              ? { ...s.currentBatch, purchaseCosts: nextCosts as BatchPurchaseCosts }
+              : s.currentBatch,
+          historicalBatches: s.historicalBatches.map((b) =>
+            b.id === batch.id ? { ...b, purchaseCosts: nextCosts as BatchPurchaseCosts } : b
+          ),
+        }));
+        try {
+          await apiFetch(`/batches/${batch.id}/purchase-costs`, {
+            method: 'PATCH',
+            body: { purchaseCosts: nextCosts },
+          });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ currentBatch: prevCurrent, historicalBatches: prevHistorical });
+          throw err;
+        }
       },
 
       setBatchDay: (dayNumber) => {
@@ -950,58 +986,155 @@ export const useAppStore = create<AppState>()(
       },
 
       deleteBatchProduct: async (productId) => {
-        await apiFetch(`/products/${productId}`, { method: 'DELETE' });
-        await get().syncFromServer();
+        const prevProducts = get().batchProducts;
+        set((s) => ({
+          batchProducts: s.batchProducts.filter((p) => p.id !== productId),
+        }));
+        try {
+          await apiFetch(`/products/${productId}`, { method: 'DELETE' });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ batchProducts: prevProducts });
+          throw err;
+        }
       },
 
       updateBatchDetails: async (params) => {
-        const batch = get().currentBatch;
+        const state = get();
+        const batch = state.currentBatch;
         if (!batch) return;
-        await apiFetch(`/batches/${batch.id}`, {
-          method: 'PATCH',
-          body: params,
+        const prevCurrent = state.currentBatch;
+        const prevHistorical = state.historicalBatches;
+        const applyPatch = (b: TruckBatch): TruckBatch => ({
+          ...b,
+          truckPlate: params.truckPlate ?? b.truckPlate,
+          qualityNotes: params.qualityNotes ?? b.qualityNotes,
+          origin: {
+            ...b.origin,
+            regionName: params.originRegionName ?? b.origin.regionName,
+            specificLocation: params.originSpecificLocation ?? b.origin.specificLocation,
+          },
         });
-        await get().syncFromServer();
+        set((s) => ({
+          currentBatch: s.currentBatch?.id === batch.id ? applyPatch(s.currentBatch) : s.currentBatch,
+          historicalBatches: s.historicalBatches.map((b) => (b.id === batch.id ? applyPatch(b) : b)),
+        }));
+        try {
+          await apiFetch(`/batches/${batch.id}`, {
+            method: 'PATCH',
+            body: params,
+          });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ currentBatch: prevCurrent, historicalBatches: prevHistorical });
+          throw err;
+        }
       },
 
       updateBatchProduct: async (productId, params) => {
-        await apiFetch(`/products/${productId}`, {
-          method: 'PATCH',
-          body: {
-            title: params.title,
-            packaging: params.packaging,
-            weightGrams: params.weightKg ? Math.round(params.weightKg * 1000) : undefined,
-            priceCents: params.pricePerBag ? Math.round(params.pricePerBag * 100) : undefined,
-            minPriceCents: params.minPrice ? Math.round(params.minPrice * 100) : undefined,
-            description: params.description,
-            ...(params.photoUrl !== undefined ? { photoUrl: params.photoUrl } : {}),
-            ...(params.photoUrls !== undefined ? { photoUrls: params.photoUrls } : {}),
-          },
-        });
-        await get().syncFromServer();
+        const prevProducts = get().batchProducts;
+        set((s) => ({
+          batchProducts: s.batchProducts.map((p) => {
+            if (p.id !== productId) return p;
+            return {
+              ...p,
+              title: params.title ?? p.title,
+              packaging: params.packaging ?? p.packaging,
+              weightKg: params.weightKg ?? p.weightKg,
+              pricePerBag: params.pricePerBag ?? p.pricePerBag,
+              minPrice: params.minPrice ?? p.minPrice,
+              description: params.description ?? p.description,
+              photoUrl: params.photoUrl !== undefined ? (params.photoUrl ?? '') : p.photoUrl,
+              photoUrls: params.photoUrls !== undefined ? params.photoUrls : p.photoUrls,
+            };
+          }),
+        }));
+        try {
+          await apiFetch(`/products/${productId}`, {
+            method: 'PATCH',
+            body: {
+              title: params.title,
+              packaging: params.packaging,
+              weightGrams: params.weightKg ? Math.round(params.weightKg * 1000) : undefined,
+              priceCents: params.pricePerBag ? Math.round(params.pricePerBag * 100) : undefined,
+              minPriceCents: params.minPrice ? Math.round(params.minPrice * 100) : undefined,
+              description: params.description,
+              ...(params.photoUrl !== undefined ? { photoUrl: params.photoUrl } : {}),
+              ...(params.photoUrls !== undefined ? { photoUrls: params.photoUrls } : {}),
+            },
+          });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ batchProducts: prevProducts });
+          throw err;
+        }
       },
 
       updateBatchPricing: async (params) => {
-        const batch = get().currentBatch;
+        const state = get();
+        const batch = state.currentBatch;
         if (!batch) return;
-        await apiFetch(`/batches/${batch.id}/pricing`, {
-          method: 'PATCH',
-          body: {
-            priceG1Cents: params.pricePerBagGrade1
-              ? Math.round(params.pricePerBagGrade1 * 100)
-              : undefined,
-            minPriceG1Cents: params.minPriceGrade1
-              ? Math.round(params.minPriceGrade1 * 100)
-              : undefined,
-            priceG2Cents: params.pricePerBagGrade2
-              ? Math.round(params.pricePerBagGrade2 * 100)
-              : undefined,
-            minPriceG2Cents: params.minPriceGrade2
-              ? Math.round(params.minPriceGrade2 * 100)
-              : undefined,
-          },
+        const prevCurrent = state.currentBatch;
+        const prevHistorical = state.historicalBatches;
+        const prevProducts = state.batchProducts;
+
+        const patchBatchPricing = (b: TruckBatch): TruckBatch => ({
+          ...b,
+          pricePerBagGrade1: params.pricePerBagGrade1 ?? b.pricePerBagGrade1,
+          minPriceGrade1: params.minPriceGrade1 ?? b.minPriceGrade1,
+          pricePerBagGrade2: params.pricePerBagGrade2 ?? b.pricePerBagGrade2,
+          minPriceGrade2: params.minPriceGrade2 ?? b.minPriceGrade2,
         });
-        await get().syncFromServer();
+
+        set((s) => ({
+          currentBatch:
+            s.currentBatch?.id === batch.id ? patchBatchPricing(s.currentBatch) : s.currentBatch,
+          historicalBatches: s.historicalBatches.map((b) =>
+            b.id === batch.id ? patchBatchPricing(b) : b
+          ),
+          batchProducts: s.batchProducts.map((p) => {
+            if (p.batchId !== batch.id) return p;
+            if (p.grade === 'GRADE_1') {
+              return {
+                ...p,
+                pricePerBag: params.pricePerBagGrade1 ?? p.pricePerBag,
+                minPrice: params.minPriceGrade1 ?? p.minPrice,
+              };
+            }
+            return {
+              ...p,
+              pricePerBag: params.pricePerBagGrade2 ?? p.pricePerBag,
+              minPrice: params.minPriceGrade2 ?? p.minPrice,
+            };
+          }),
+        }));
+        try {
+          await apiFetch(`/batches/${batch.id}/pricing`, {
+            method: 'PATCH',
+            body: {
+              priceG1Cents: params.pricePerBagGrade1
+                ? Math.round(params.pricePerBagGrade1 * 100)
+                : undefined,
+              minPriceG1Cents: params.minPriceGrade1
+                ? Math.round(params.minPriceGrade1 * 100)
+                : undefined,
+              priceG2Cents: params.pricePerBagGrade2
+                ? Math.round(params.pricePerBagGrade2 * 100)
+                : undefined,
+              minPriceG2Cents: params.minPriceGrade2
+                ? Math.round(params.minPriceGrade2 * 100)
+                : undefined,
+            },
+          });
+          void get().syncFromServer();
+        } catch (err) {
+          set({
+            currentBatch: prevCurrent,
+            historicalBatches: prevHistorical,
+            batchProducts: prevProducts,
+          });
+          throw err;
+        }
       },
 
       createProductAndBatch: async (params) => {
@@ -1230,7 +1363,7 @@ export const useAppStore = create<AppState>()(
 
         try {
           const res = await apiFetch<{
-            sale: { status: string; totalAmountCents: number };
+            sale: { id?: string; status: string; totalAmountCents: number; createdAt?: string };
           }>('/sales', {
             method: 'POST',
             idempotent: true,
@@ -1261,8 +1394,56 @@ export const useAppStore = create<AppState>()(
                   : undefined,
             },
           });
-          await get().syncFromServer();
           const ksh = Math.round(res.sale.totalAmountCents / 100);
+          if (res.sale.status !== 'PENDING_APPROVAL') {
+            const saleEntry: SaleTransaction = {
+              id: res.sale.id || `temp-sale-${Date.now()}`,
+              batchId: batch.id,
+              sellerId: state.currentUserId,
+              sellerName: state.currentUserName,
+              timestamp: res.sale.createdAt || new Date().toISOString(),
+              grade: params.grade,
+              quantityNets: params.quantityNets,
+              negotiatedUnitPrice: params.negotiatedUnitPrice,
+              totalAmount: ksh,
+              paymentMethod: params.paymentMethod,
+              mpesaReceiptCode: params.mpesaReceiptCode,
+              buyerName: params.buyerName,
+              buyerPhone: params.buyerPhone,
+              buyerNationalId: params.buyerNationalId,
+              customerNotes: params.customerNotes,
+              creditApprovalStatus: params.paymentMethod === 'CREDIT' ? 'APPROVED' : undefined,
+            };
+            const deductStock = (b: TruckBatch): TruckBatch =>
+              params.grade === 'GRADE_1'
+                ? {
+                    ...b,
+                    remainingGrade1Nets: Math.max(0, b.remainingGrade1Nets - params.quantityNets),
+                  }
+                : {
+                    ...b,
+                    remainingGrade2Nets: Math.max(0, b.remainingGrade2Nets - params.quantityNets),
+                  };
+
+            set((s) => ({
+              sales: [saleEntry, ...s.sales],
+              currentBatch: s.currentBatch?.id === batch.id ? deductStock(s.currentBatch) : s.currentBatch,
+              historicalBatches: s.historicalBatches.map((b) =>
+                b.id === batch.id ? deductStock(b) : b
+              ),
+              allocations:
+                myAssignment
+                  ? s.allocations.map((a) =>
+                      a.id === myAssignment.id
+                        ? params.grade === 'GRADE_1'
+                          ? { ...a, grade1Sold: a.grade1Sold + params.quantityNets }
+                          : { ...a, grade2Sold: a.grade2Sold + params.quantityNets }
+                        : a
+                    )
+                  : s.allocations,
+            }));
+          }
+          void get().syncFromServer();
           return {
             success: true,
             message:
@@ -1279,27 +1460,127 @@ export const useAppStore = create<AppState>()(
       },
 
       approveCreditSale: async (creditEntryId) => {
-        await apiFetch(`/credit-entries/${creditEntryId}/approve`, { method: 'POST', body: {} });
-        await get().syncFromServer();
+        const prevCredits = get().customerCredits;
+        set((s) => ({
+          customerCredits: s.customerCredits.map((c) => ({
+            ...c,
+            records: c.records.map((r) =>
+              r.id === creditEntryId ? { ...r, approvalStatus: 'APPROVED' } : r
+            ),
+          })),
+        }));
+        try {
+          await apiFetch(`/credit-entries/${creditEntryId}/approve`, { method: 'POST', body: {} });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ customerCredits: prevCredits });
+          throw err;
+        }
       },
 
       rejectCreditSale: async (creditEntryId) => {
-        await apiFetch(`/credit-entries/${creditEntryId}/reject`, { method: 'POST', body: {} });
-        await get().syncFromServer();
+        const prevCredits = get().customerCredits;
+        set((s) => ({
+          customerCredits: s.customerCredits.map((c) => {
+            const records = c.records.map((r) =>
+              r.id === creditEntryId ? { ...r, approvalStatus: 'REJECTED' as const } : r
+            );
+            const totalOutstandingCredit = records
+              .filter((r) => r.approvalStatus !== 'REJECTED')
+              .reduce((sum, r) => sum + Math.max(0, r.totalOwed - r.amountPaid), 0);
+            return { ...c, records, totalOutstandingCredit };
+          }),
+        }));
+        try {
+          await apiFetch(`/credit-entries/${creditEntryId}/reject`, { method: 'POST', body: {} });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ customerCredits: prevCredits });
+          throw err;
+        }
       },
 
       recordCreditRepayment: async (params) => {
-        await apiFetch(`/credit-entries/${params.creditEntryId}/repayments`, {
-          method: 'POST',
-          idempotent: true,
-          body: {
-            method: params.paymentMethod,
-            amountCents: Math.round(params.amount * 100),
-            mpesaReceipt: params.mpesaReceiptCode,
-            payerPhoneE164: params.payerPhone,
-          },
+        const state = get();
+        const prevCredits = state.customerCredits;
+        const prevRepayments = state.creditRepayments;
+        let matchedEntryMeta: {
+          batchId: string;
+          truckPlate: string;
+          originRegion: string;
+          originSpecificLocation: string;
+          dateIssued: string;
+          authorizedBy: string;
+        } | null = null;
+
+        set((s) => {
+          const updatedCredits = s.customerCredits.map((c) => {
+            let changed = false;
+            const records = c.records.map((r) => {
+              if (r.id !== params.creditEntryId) return r;
+              changed = true;
+              matchedEntryMeta = {
+                batchId: r.batchId,
+                truckPlate: r.truckPlate,
+                originRegion: r.originRegion,
+                originSpecificLocation: r.originSpecificLocation,
+                dateIssued: r.dateIssued,
+                authorizedBy: r.authorizedBy,
+              };
+              const nextPaid = Math.min(r.totalOwed, r.amountPaid + params.amount);
+              const nextStatus =
+                nextPaid >= r.totalOwed ? ('SETTLED' as const) : ('PARTIAL' as const);
+              return { ...r, amountPaid: nextPaid, status: nextStatus };
+            });
+            if (!changed) return c;
+            const totalOutstandingCredit = records
+              .filter((r) => r.approvalStatus !== 'REJECTED')
+              .reduce((sum, r) => sum + Math.max(0, r.totalOwed - r.amountPaid), 0);
+            return { ...c, records, totalOutstandingCredit };
+          });
+
+          const tempRepayment: CreditRepayment | null = matchedEntryMeta
+            ? {
+                id: `temp-repay-${Date.now()}`,
+                creditEntryId: params.creditEntryId,
+                batchId: (matchedEntryMeta as { batchId: string }).batchId,
+                truckPlate: (matchedEntryMeta as { truckPlate: string }).truckPlate,
+                originRegion: (matchedEntryMeta as { originRegion: string }).originRegion,
+                originSpecificLocation: (matchedEntryMeta as { originSpecificLocation: string }).originSpecificLocation,
+                dateIssued: (matchedEntryMeta as { dateIssued: string }).dateIssued,
+                authorizedBy: (matchedEntryMeta as { authorizedBy: string }).authorizedBy,
+                timestamp: new Date().toISOString(),
+                amountPaid: params.amount,
+                paymentMethod: params.paymentMethod,
+                mpesaReceiptCode: params.mpesaReceiptCode,
+                collectedBy: s.currentUserName || 'Staff',
+              }
+            : null;
+
+          return {
+            customerCredits: updatedCredits,
+            creditRepayments: tempRepayment
+              ? [tempRepayment, ...s.creditRepayments]
+              : s.creditRepayments,
+          };
         });
-        await get().syncFromServer();
+
+        try {
+          await apiFetch(`/credit-entries/${params.creditEntryId}/repayments`, {
+            method: 'POST',
+            idempotent: true,
+            body: {
+              method: params.paymentMethod,
+              amountCents: Math.round(params.amount * 100),
+              mpesaReceipt: params.mpesaReceiptCode,
+              payerPhoneE164: params.payerPhone,
+            },
+          });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ customerCredits: prevCredits, creditRepayments: prevRepayments });
+          throw err;
+        }
       },
 
       addDailyExpense: async (params) => {
@@ -1445,16 +1726,42 @@ export const useAppStore = create<AppState>()(
       },
 
       approveDailyReconciliation: async (reconciliationId) => {
-        await apiFetch(`/reconciliations/${reconciliationId}/approve`, {
-          method: 'POST',
-          body: {},
-        });
-        await get().syncFromServer();
+        const prevRecs = get().reconciliations;
+        set((s) => ({
+          reconciliations: s.reconciliations.map((r) =>
+            r.id === reconciliationId
+              ? { ...r, masterApprovalStatus: 'APPROVED', masterApprovedAt: new Date().toISOString() }
+              : r
+          ),
+        }));
+        try {
+          await apiFetch(`/reconciliations/${reconciliationId}/approve`, {
+            method: 'POST',
+            body: {},
+          });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ reconciliations: prevRecs });
+          throw err;
+        }
       },
 
       acknowledgeStockAllocation: async (allocationId) => {
-        await apiFetch(`/assignments/${allocationId}/acknowledge`, { method: 'POST', body: {} });
-        await get().syncFromServer();
+        const prevAllocations = get().allocations;
+        set((s) => ({
+          allocations: s.allocations.map((a) =>
+            a.id === allocationId
+              ? { ...a, acknowledgmentStatus: 'ACKNOWLEDGED', acknowledgedAt: new Date().toISOString() }
+              : a
+          ),
+        }));
+        try {
+          await apiFetch(`/assignments/${allocationId}/acknowledge`, { method: 'POST', body: {} });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ allocations: prevAllocations });
+          throw err;
+        }
       },
 
       reportStockDiscrepancy: async (allocationId, params) => {
@@ -1468,12 +1775,23 @@ export const useAppStore = create<AppState>()(
             note: params.note,
           },
         });
-        await get().syncFromServer();
+        void get().syncFromServer();
       },
 
       resolveStockDiscrepancy: async (alertId) => {
-        await apiFetch(`/discrepancy-alerts/${alertId}/resolve`, { method: 'POST', body: {} });
-        await get().syncFromServer();
+        const prevAlerts = get().stockDiscrepancyAlerts;
+        set((s) => ({
+          stockDiscrepancyAlerts: s.stockDiscrepancyAlerts.map((a) =>
+            a.id === alertId ? { ...a, status: 'RESOLVED' } : a
+          ),
+        }));
+        try {
+          await apiFetch(`/discrepancy-alerts/${alertId}/resolve`, { method: 'POST', body: {} });
+          void get().syncFromServer();
+        } catch (err) {
+          set({ stockDiscrepancyAlerts: prevAlerts });
+          throw err;
+        }
       },
 
       resetToSampleData: async () => {

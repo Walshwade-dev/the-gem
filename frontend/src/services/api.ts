@@ -21,10 +21,19 @@ export function getApiBaseUrl(): string {
 
 type ClerkTokenGetter = () => Promise<string | null>;
 
+const CLERK_TOKEN_TTL_MS = 40_000;
 let clerkTokenGetter: ClerkTokenGetter | null = null;
+let cachedClerkToken: string | null = null;
+let cachedClerkTokenAt = 0;
+
+export function clearCachedAuthToken() {
+  cachedClerkToken = null;
+  cachedClerkTokenAt = 0;
+}
 
 export function registerClerkTokenGetter(getter: ClerkTokenGetter | null) {
   clerkTokenGetter = getter;
+  clearCachedAuthToken();
 }
 
 export class ApiError extends Error {
@@ -44,15 +53,23 @@ function generateIdempotencyKey(): string {
   return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-async function resolveBearerToken(): Promise<{ token: string | null; kind: 'clerk' | 'seller' | null }> {
+async function resolveBearerToken(
+  forceRefresh = false
+): Promise<{ token: string | null; kind: 'clerk' | 'seller' | null }> {
   if (clerkTokenGetter) {
+    if (!forceRefresh && cachedClerkToken && Date.now() - cachedClerkTokenAt < CLERK_TOKEN_TTL_MS) {
+      return { token: cachedClerkToken, kind: 'clerk' };
+    }
     try {
       const clerkJwt = await clerkTokenGetter();
       if (clerkJwt) {
+        cachedClerkToken = clerkJwt;
+        cachedClerkTokenAt = Date.now();
         return { token: clerkJwt, kind: 'clerk' };
       }
+      clearCachedAuthToken();
     } catch {
-      // fall back to seller token
+      clearCachedAuthToken();
     }
   }
   const sellerTokens = await sellerTokenStorage.get();
@@ -130,6 +147,18 @@ export async function apiFetch<T = unknown>(
   };
 
   let { res, json } = await doRequest(headers);
+
+  // Retry once on 401 for Clerk JWT cache expiry
+  if (res.status === 401 && tokenKind === 'clerk' && !options.skipAuth && clerkTokenGetter) {
+    clearCachedAuthToken();
+    const fresh = await resolveBearerToken(true);
+    if (fresh.token && fresh.kind === 'clerk') {
+      headers.Authorization = `Bearer ${fresh.token}`;
+      const retried = await doRequest(headers);
+      res = retried.res;
+      json = retried.json;
+    }
+  }
 
   // Automatic Seller refresh token rotation on 401
   if (res.status === 401 && tokenKind === 'seller' && !options.skipAuth) {
