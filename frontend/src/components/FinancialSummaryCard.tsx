@@ -16,6 +16,7 @@ import {
   isNccExpense,
   normalizeTruckPlate,
 } from '../utils/truckNcc';
+import { getSaleCashAmount, getSaleMpesaAmount } from '../utils/paymentBreakdown';
 
 interface FinancialSummaryCardProps {
   selectedBatchId?: string;
@@ -102,10 +103,8 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = React.m
     .filter((g) => g.isPaid && !platesWithTodayNccExpense.has(g.plateKey))
     .reduce((sum, g) => sum + g.amount, 0);
 
-  // Cash calculations
-  const cashSales = todaySales
-    .filter(s => s.paymentMethod === 'CASH')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  // Cash calculations (includes SPLIT cash leg)
+  const cashSales = todaySales.reduce((sum, s) => sum + getSaleCashAmount(s), 0);
 
   const cashRepayments = todayRepayments
     .filter(r => r.paymentMethod === 'CASH')
@@ -122,10 +121,8 @@ export const FinancialSummaryCard: React.FC<FinancialSummaryCardProps> = React.m
 
   const netCashInHand = cashSales + cashRepayments - (cashExpenses + cashLabor);
 
-  // M-Pesa calculations
-  const mpesaSales = todaySales
-    .filter(s => s.paymentMethod === 'MPESA')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  // M-Pesa calculations (includes SPLIT mpesa leg)
+  const mpesaSales = todaySales.reduce((sum, s) => sum + getSaleMpesaAmount(s), 0);
 
   const mpesaRepayments = todayRepayments
     .filter(r => r.paymentMethod === 'MPESA')

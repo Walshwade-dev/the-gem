@@ -3,6 +3,8 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
+  AccessAuthorizationState,
+  AccessRequestItem,
   BatchProduct,
   BatchPurchaseCosts,
   CasualLaborer,
@@ -67,6 +69,20 @@ export interface AppState {
   isLockedDown: boolean;
   lockdownReason?: string;
 
+  // Developer Account Authorization Gate
+  isDeveloper: boolean;
+  pendingAccessRequests: AccessRequestItem[];
+  accessAuthorizationState: AccessAuthorizationState | null;
+  clearAccessAuthorizationState: () => void;
+  approveAccessRequest: (
+    id: string,
+    opts: { role: 'MERCHANT' | 'SELLER'; storeName?: string; phoneE164?: string }
+  ) => Promise<{ success: boolean; message: string }>;
+  rejectAccessRequest: (
+    id: string,
+    reason?: string
+  ) => Promise<{ success: boolean; message: string }>;
+
   // Active & Historical Batches
   selectedBatchId: string | null;
   currentBatch: TruckBatch | null;
@@ -95,8 +111,8 @@ export interface AppState {
   syncSystemTheme: (scheme: 'light' | 'dark' | null | undefined) => void;
   isPrivacyMode: boolean;
   togglePrivacyMode: () => void;
-  acceptedPaymentModes: Record<PaymentMethod, boolean>;
-  togglePaymentMode: (mode: PaymentMethod) => void;
+  acceptedPaymentModes: Record<'CASH' | 'MPESA' | 'CREDIT', boolean>;
+  togglePaymentMode: (mode: 'CASH' | 'MPESA' | 'CREDIT') => void;
 
   // Policy Acceptance
   merchantPolicyAccepted: boolean;
@@ -113,17 +129,6 @@ export interface AppState {
     fullName?: string;
     storeName?: string;
   }) => Promise<{ success: boolean; message: string }>;
-  createClerkUser: (params: {
-    email: string;
-    password: string;
-    fullName: string;
-    role: 'MERCHANT' | 'SELLER';
-    phoneE164?: string;
-  }) => Promise<{
-    success: boolean;
-    message: string;
-    user?: { id: string; email: string; fullName: string; role: 'MERCHANT' | 'SELLER' };
-  }>;
   restoreSellerSession: () => Promise<boolean>;
   requestSellerOtp: (
     phone: string,
@@ -259,6 +264,8 @@ export interface AppState {
     pricingMode?: 'PER_NET' | 'BY_WEIGHT';
     negotiatedUnitPrice: number;
     paymentMethod: PaymentMethod;
+    cashAmount?: number;
+    mpesaAmount?: number;
     buyerName?: string;
     buyerPhone?: string;
     buyerNationalId?: string;
@@ -414,6 +421,10 @@ export const useAppStore = create<AppState>()(
       incrementSimSmsSent: () => set((s) => ({ simSmsSentCount: s.simSmsSentCount + 1 })),
 
       isLockedDown: false,
+      isDeveloper: false,
+      pendingAccessRequests: [],
+      accessAuthorizationState: null,
+      clearAccessAuthorizationState: () => set({ accessAuthorizationState: null }),
       selectedBatchId: null,
       currentBatch: null,
       historicalBatches: [],
@@ -481,7 +492,7 @@ export const useAppStore = create<AppState>()(
           if (inFlightSync) return inFlightSync;
           inFlightSync = (async () => {
             try {
-              const payload = await apiFetch<BackendSyncPayload>('/sync');
+              const payload = await apiFetch<BackendSyncPayload>('/sync', { timeoutMs: 60_000 });
               const mapped = mapSyncPayloadToStore(payload);
               const prevSelectedId = get().currentBatch?.id ?? get().selectedBatchId;
               const allMapped = [mapped.currentBatch, ...mapped.historicalBatches].filter(
@@ -539,10 +550,61 @@ export const useAppStore = create<AppState>()(
           await apiFetch('/auth/master/sync', {
             method: 'POST',
             body: profile ?? {},
+            timeoutMs: 60_000,
           });
-          await get().syncFromServer();
+          set({ accessAuthorizationState: null });
+          const synced = await get().syncFromServer();
+          if (!synced) {
+            return {
+              success: false,
+              message:
+                get().lastSyncError || 'Failed to sync store data from server. Please try again.',
+            };
+          }
           return { success: true, message: 'Authenticated with Clerk & synced.' };
         } catch (err) {
+          if (err instanceof ApiError && err.status === 403 && err.data && typeof err.data === 'object') {
+            const data = err.data as {
+              error?: string;
+              requestId?: string;
+              email?: string;
+              fullName?: string;
+              reason?: string;
+              message?: string;
+            };
+            if (data.error === 'PENDING_DEVELOPER_AUTHORIZATION') {
+              const msg =
+                data.message ||
+                'Your account is awaiting developer authorization. The developer has been notified.';
+              set({
+                isAuthenticated: false,
+                accessAuthorizationState: {
+                  status: 'PENDING',
+                  requestId: data.requestId,
+                  email: data.email,
+                  fullName: data.fullName,
+                  message: msg,
+                },
+              });
+              return { success: false, message: msg };
+            }
+            if (data.error === 'ACCESS_REJECTED') {
+              const msg =
+                data.message || 'Your account access request was declined by the developer.';
+              set({
+                isAuthenticated: false,
+                accessAuthorizationState: {
+                  status: 'REJECTED',
+                  requestId: data.requestId,
+                  email: data.email,
+                  fullName: data.fullName,
+                  reason: data.reason,
+                  message: msg,
+                },
+              });
+              return { success: false, message: msg };
+            }
+          }
           return {
             success: false,
             message: err instanceof Error ? err.message : 'Master sync failed',
@@ -550,29 +612,43 @@ export const useAppStore = create<AppState>()(
         }
       },
 
-      createClerkUser: async (params) => {
+      approveAccessRequest: async (id, opts) => {
         try {
-          const res = await apiFetch<{
-            success: boolean;
-            message: string;
-            user?: { id: string; email: string; fullName: string; role: 'MERCHANT' | 'SELLER' };
-          }>('/auth/clerk/create-user', {
+          await apiFetch(`/auth/access-requests/${id}/approve`, {
             method: 'POST',
-            body: params,
+            body: opts,
           });
+          set((s) => ({
+            pendingAccessRequests: s.pendingAccessRequests.filter((r) => r.id !== id),
+          }));
           void get().syncFromServer();
           return {
             success: true,
-            message: res.message || 'User credentials successfully created in Clerk.',
-            user: res.user,
+            message: `Authorized user as ${opts.role === 'MERCHANT' ? 'Master Admin' : 'Sales Agent'}.`,
           };
         } catch (err) {
           return {
             success: false,
-            message:
-              err instanceof Error
-                ? err.message
-                : 'Failed to create user in Clerk. Please check details and try again.',
+            message: err instanceof Error ? err.message : 'Failed to authorize account.',
+          };
+        }
+      },
+
+      rejectAccessRequest: async (id, reason) => {
+        try {
+          await apiFetch(`/auth/access-requests/${id}/reject`, {
+            method: 'POST',
+            body: reason ? { reason } : {},
+          });
+          set((s) => ({
+            pendingAccessRequests: s.pendingAccessRequests.filter((r) => r.id !== id),
+          }));
+          void get().syncFromServer();
+          return { success: true, message: 'Access request declined.' };
+        } catch (err) {
+          return {
+            success: false,
+            message: err instanceof Error ? err.message : 'Failed to decline access request.',
           };
         }
       },
@@ -708,6 +784,9 @@ export const useAppStore = create<AppState>()(
         await sellerTokenStorage.clear();
         set({
           isAuthenticated: false,
+          isDeveloper: false,
+          pendingAccessRequests: [],
+          accessAuthorizationState: null,
           currentUserId: '',
           currentUserName: '',
           selectedBatchId: null,
@@ -1379,6 +1458,14 @@ export const useAppStore = create<AppState>()(
               weighedGrams,
               unitPricePerNetCents: Math.round(params.negotiatedUnitPrice * 100),
               paymentMode: params.paymentMethod,
+              cashAmountCents:
+                params.paymentMethod === 'SPLIT' && params.cashAmount
+                  ? Math.round(params.cashAmount * 100)
+                  : undefined,
+              mpesaAmountCents:
+                params.paymentMethod === 'SPLIT' && params.mpesaAmount
+                  ? Math.round(params.mpesaAmount * 100)
+                  : undefined,
               mpesaReceipt: params.mpesaReceiptCode,
               payerPhoneE164: params.buyerPhone,
               buyerName: params.buyerName,
@@ -1410,6 +1497,18 @@ export const useAppStore = create<AppState>()(
               negotiatedUnitPrice: params.negotiatedUnitPrice,
               totalAmount: ksh,
               paymentMethod: params.paymentMethod,
+              cashAmount:
+                params.paymentMethod === 'SPLIT'
+                  ? params.cashAmount
+                  : params.paymentMethod === 'CASH'
+                    ? ksh
+                    : 0,
+              mpesaAmount:
+                params.paymentMethod === 'SPLIT'
+                  ? params.mpesaAmount
+                  : params.paymentMethod === 'MPESA'
+                    ? ksh
+                    : 0,
               mpesaReceiptCode: params.mpesaReceiptCode,
               buyerName: params.buyerName,
               buyerPhone: params.buyerPhone,

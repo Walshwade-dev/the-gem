@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 import { AppDb } from '../db/pool.js';
 import {
   casualLaborers,
@@ -161,6 +161,22 @@ export async function computeReconciliationPreview(
       )
     );
 
+  const scopeSaleIds = scopeSales.map((s) => s.id);
+  const salePaymentRows =
+    scopeSaleIds.length > 0
+      ? await db
+          .select()
+          .from(payments)
+          .where(inArray(payments.saleId, scopeSaleIds))
+      : [];
+  const paymentsBySaleId = new Map<string, typeof salePaymentRows>();
+  for (const p of salePaymentRows) {
+    if (!p.saleId) continue;
+    const arr = paymentsBySaleId.get(p.saleId) ?? [];
+    arr.push(p);
+    paymentsBySaleId.set(p.saleId, arr);
+  }
+
   let soldG1NominalGrams = 0;
   let soldG2NominalGrams = 0;
   let negotiationDiscountCents = 0;
@@ -200,7 +216,18 @@ export async function computeReconciliationPreview(
 
     if (s.paymentMode === 'CASH') cashSalesCents += s.totalAmountCents;
     else if (s.paymentMode === 'MPESA') mpesaSalesCents += s.totalAmountCents;
-    else if (s.paymentMode === 'CREDIT') creditSalesCents += s.totalAmountCents;
+    else if (s.paymentMode === 'SPLIT') {
+      const legs = paymentsBySaleId.get(s.id) ?? [];
+      if (legs.length > 0) {
+        for (const leg of legs) {
+          if (leg.method === 'CASH') cashSalesCents += leg.amountCents;
+          else if (leg.method === 'MPESA') mpesaSalesCents += leg.amountCents;
+        }
+      } else if (s.paymentBreakdown) {
+        cashSalesCents += s.paymentBreakdown.cashAmountCents ?? 0;
+        mpesaSalesCents += s.paymentBreakdown.mpesaAmountCents ?? 0;
+      }
+    } else if (s.paymentMode === 'CREDIT') creditSalesCents += s.totalAmountCents;
   }
 
   // Repayments recorded by this person on businessDate

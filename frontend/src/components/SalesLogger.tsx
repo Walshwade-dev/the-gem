@@ -41,6 +41,7 @@ export const SalesLogger: React.FC = React.memo(() => {
     batchProducts, 
     recordSale, 
     role, 
+    storeName,
     currentUserId,
     currentUserName, 
     currentUserPhone, 
@@ -60,6 +61,7 @@ export const SalesLogger: React.FC = React.memo(() => {
       batchProducts: s.batchProducts,
       recordSale: s.recordSale,
       role: s.role,
+      storeName: s.storeName,
       currentUserId: s.currentUserId,
       currentUserName: s.currentUserName,
       currentUserPhone: s.currentUserPhone,
@@ -116,6 +118,7 @@ export const SalesLogger: React.FC = React.memo(() => {
     : (selectedGrade === 'GRADE_1' ? (currentBatch?.initialGrade1Nets || 0) : (currentBatch?.initialGrade2Nets || 0));
 
   const [quantity, setQuantity] = useState<number>(5);
+  const [quantityInput, setQuantityInput] = useState<string>('5');
 
   const getBatchPriceForGrade = (grade: ProduceGrade) => {
     if (grade === 'GRADE_1') {
@@ -145,10 +148,19 @@ export const SalesLogger: React.FC = React.memo(() => {
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
 
+  const isModeEnabled = (m: PaymentMethod) =>
+    m === 'SPLIT' ? Boolean(paymentModes.CASH && paymentModes.MPESA) : Boolean(paymentModes[m]);
+
   // Keep selected paymentMethod aligned with Master's acceptedPaymentModes
   React.useEffect(() => {
-    if (!paymentModes[paymentMethod]) {
-      const firstActive = (['CASH', 'MPESA', 'CREDIT'] as PaymentMethod[]).find((m) => paymentModes[m]);
+    const enabled =
+      paymentMethod === 'SPLIT'
+        ? Boolean(paymentModes.CASH && paymentModes.MPESA)
+        : Boolean(paymentModes[paymentMethod]);
+    if (!enabled) {
+      const firstActive = (['CASH', 'MPESA', 'CREDIT'] as Array<'CASH' | 'MPESA' | 'CREDIT'>).find(
+        (m) => paymentModes[m]
+      );
       if (firstActive) {
         setPaymentMethod(firstActive);
       }
@@ -158,15 +170,52 @@ export const SalesLogger: React.FC = React.memo(() => {
   const [buyerPhone, setBuyerPhone] = useState<string>('');
   const [buyerNationalId, setBuyerNationalId] = useState<string>('');
   const [mpesaCode, setMpesaCode] = useState<string>('');
+  const [splitCashInput, setSplitCashInput] = useState<string>('');
+  const [splitMpesaInput, setSplitMpesaInput] = useState<string>('');
+  const prevSplitSyncRef = useRef<{ method: PaymentMethod; total: number }>({
+    method: 'CASH',
+    total: 0,
+  });
   const [isSubmittingSale, setIsSubmittingSale] = useState<boolean>(false);
   const [smsPermissionGranted, setSmsPermissionGranted] = useState<boolean>(false);
   const [autoDetectedNotice, setAutoDetectedNotice] = useState<string | null>(null);
   const lastHandledSmsIdRef = useRef<string | null>(null);
+  const [stkConfig, setStkConfig] = useState<{
+    mode: string;
+    provider: string;
+    isSandbox: boolean;
+    isSimulation: boolean;
+    canSimulateCallback: boolean;
+    configured: boolean;
+  } | null>(null);
+  const [simulatingStk, setSimulatingStk] = useState<boolean>(false);
   const [stkState, setStkState] = useState<{
     status: 'IDLE' | 'SENDING' | 'WAITING' | 'COMPLETE' | 'FAILED';
     requestId?: string;
     message?: string;
+    canSimulateCallback?: boolean;
   }>({ status: 'IDLE' });
+
+  useEffect(() => {
+    let cancelled = false;
+    void apiFetch<{
+      mode: string;
+      provider: string;
+      isSandbox: boolean;
+      isSimulation: boolean;
+      canSimulateCallback: boolean;
+      configured: boolean;
+    }>('/mpesa/config')
+      .then((cfg) => {
+        if (!cancelled && cfg?.mode) setStkConfig(cfg);
+      })
+      .catch(() => {
+        // Live Render backend may not expose /mpesa/config yet; degrade cleanly
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (stkState.status !== 'WAITING' || !stkState.requestId) return;
@@ -192,18 +241,21 @@ export const SalesLogger: React.FC = React.memo(() => {
           setStkState({
             status: 'COMPLETE',
             requestId: stkState.requestId,
+            canSimulateCallback: stkState.canSimulateCallback,
             message: `M-Pesa payment confirmed${code ? ` (${code})` : ''}`,
           });
         } else if (res.status === 'FAILED') {
           setStkState({
             status: 'FAILED',
             requestId: stkState.requestId,
+            canSimulateCallback: stkState.canSimulateCallback,
             message: res.failedReason || 'Customer cancelled or M-Pesa prompt failed.',
           });
         } else if (attempts >= 20) {
           setStkState({
             status: 'FAILED',
             requestId: stkState.requestId,
+            canSimulateCallback: stkState.canSimulateCallback,
             message: 'Timed out waiting for M-Pesa PIN. Ask customer or retry.',
           });
         }
@@ -234,9 +286,17 @@ export const SalesLogger: React.FC = React.memo(() => {
     }
     const qty = quantity || 0;
     const price = parseFloat(unitPrice) || 0;
-    const amountKsh = Math.round(qty * price);
+    const amountKsh =
+      paymentMethod === 'SPLIT'
+        ? Math.max(0, Math.round(parseFloat(splitMpesaInput) || 0))
+        : Math.round(qty * price);
     if (amountKsh <= 0) {
-      Alert.alert('Invalid Amount', 'Enter quantity and unit price before sending Pochi payment details.');
+      Alert.alert(
+        'Invalid Amount',
+        paymentMethod === 'SPLIT'
+          ? 'Enter a valid M-Pesa split amount (> 0) before sending Pochi payment details.'
+          : 'Enter quantity and unit price before sending Pochi payment details.'
+      );
       return;
     }
 
@@ -284,9 +344,17 @@ export const SalesLogger: React.FC = React.memo(() => {
     }
     const qty = quantity || 0;
     const price = parseFloat(unitPrice) || 0;
-    const amountKsh = Math.round(qty * price);
+    const amountKsh =
+      paymentMethod === 'SPLIT'
+        ? Math.max(0, Math.round(parseFloat(splitMpesaInput) || 0))
+        : Math.round(qty * price);
     if (amountKsh <= 0) {
-      Alert.alert('Invalid Amount', 'Enter quantity and unit price before sending an M-Pesa prompt.');
+      Alert.alert(
+        'Invalid Amount',
+        paymentMethod === 'SPLIT'
+          ? 'Enter a valid M-Pesa split amount (> 0) before sending an M-Pesa prompt.'
+          : 'Enter quantity and unit price before sending an M-Pesa prompt.'
+      );
       return;
     }
 
@@ -296,6 +364,9 @@ export const SalesLogger: React.FC = React.memo(() => {
         requestId: string;
         phoneE164: string;
         amountKsh: number;
+        isSandbox?: boolean;
+        isSimulation?: boolean;
+        canSimulateCallback?: boolean;
       }>('/mpesa/stk-push', {
         method: 'POST',
         body: {
@@ -305,15 +376,60 @@ export const SalesLogger: React.FC = React.memo(() => {
           assignmentId: isSeller ? sellerAllocation?.id : undefined,
         },
       });
+      const canSimulate = res.canSimulateCallback ?? stkConfig?.canSimulateCallback ?? false;
+      const isSandbox = res.isSandbox ?? stkConfig?.isSandbox ?? false;
       setStkState({
         status: 'WAITING',
         requestId: res.requestId,
-        message: `Prompt sent to ${res.phoneE164} for Ksh ${res.amountKsh.toLocaleString()}. Waiting for PIN...`,
+        canSimulateCallback: canSimulate,
+        message: `${
+          isSandbox ? '[DARAJA SANDBOX] ' : ''
+        }Prompt sent to ${res.phoneE164} for Ksh ${res.amountKsh.toLocaleString()}. Waiting for PIN...`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to send STK Push';
       setStkState({ status: 'FAILED', message: msg });
       Alert.alert('STK Push Failed', msg);
+    }
+  };
+
+  const handleSimulateStkOutcome = async (outcome: 'COMPLETE' | 'FAILED') => {
+    if (!stkState.requestId || simulatingStk) return;
+    setSimulatingStk(true);
+    try {
+      const res = await apiFetch<{
+        status: 'COMPLETE' | 'FAILED';
+        mpesaReceipt?: string | null;
+        failedReason?: string | null;
+      }>(`/mpesa/stk-simulate/${stkState.requestId}`, {
+        method: 'POST',
+        body: { outcome },
+      });
+      if (res.status === 'COMPLETE') {
+        const code = (res.mpesaReceipt || '').toUpperCase().slice(0, 10);
+        if (code) setMpesaCode(code);
+        setAutoDetectedNotice(`Daraja STK Sandbox Paid${code ? ` • ${code}` : ''}`);
+        setStkState({
+          status: 'COMPLETE',
+          requestId: stkState.requestId,
+          canSimulateCallback: stkState.canSimulateCallback,
+          message: `Daraja sandbox payment confirmed${code ? ` (Ref: ${code})` : ''}.`,
+        });
+      } else {
+        setStkState({
+          status: 'FAILED',
+          requestId: stkState.requestId,
+          canSimulateCallback: stkState.canSimulateCallback,
+          message: res.failedReason || 'Simulated customer cancellation.',
+        });
+      }
+    } catch (err) {
+      Alert.alert(
+        'Simulation Error',
+        err instanceof Error ? err.message : 'Unable to simulate STK callback'
+      );
+    } finally {
+      setSimulatingStk(false);
     }
   };
 
@@ -364,7 +480,7 @@ export const SalesLogger: React.FC = React.memo(() => {
 
   // Auto-detect incoming M-Pesa SMS (real Android BroadcastReceiver + __DEV__ simulator bridge)
   useEffect(() => {
-    if (paymentMethod !== 'MPESA') return;
+    if (paymentMethod !== 'MPESA' && paymentMethod !== 'SPLIT') return;
 
     if (Platform.OS === 'android') {
       NativeModules.MpesaSmsModule?.startListening?.();
@@ -415,7 +531,7 @@ export const SalesLogger: React.FC = React.memo(() => {
 
   // Auto-apply recent incoming M-Pesa SMS captured while user was on another tab
   useEffect(() => {
-    if (paymentMethod !== 'MPESA' || !lastIncomingMpesaSms) return;
+    if ((paymentMethod !== 'MPESA' && paymentMethod !== 'SPLIT') || !lastIncomingMpesaSms) return;
     const isFresh = Date.now() - lastIncomingMpesaSms.receivedAt < 10 * 60 * 1000;
     if (!isFresh) {
       clearLastIncomingMpesaSms();
@@ -470,6 +586,41 @@ export const SalesLogger: React.FC = React.memo(() => {
 
   const numericPrice = parseFloat(unitPrice) || 0;
   const totalAmount = quantity * numericPrice;
+  const roundedSaleTotal = Math.max(0, Math.round(totalAmount));
+
+  // Keep Split Payment inputs balanced automatically when entering SPLIT or when sale total changes
+  useEffect(() => {
+    const prev = prevSplitSyncRef.current;
+    if (paymentMethod === 'SPLIT') {
+      const enteringSplit = prev.method !== 'SPLIT';
+      const totalChanged = prev.total !== roundedSaleTotal;
+      if (enteringSplit || (splitCashInput === '' && splitMpesaInput === '')) {
+        const cashHalf = Math.floor(roundedSaleTotal / 2);
+        const mpesaRest = Math.max(0, roundedSaleTotal - cashHalf);
+        setSplitCashInput(roundedSaleTotal > 0 ? String(cashHalf) : '');
+        setSplitMpesaInput(roundedSaleTotal > 0 ? String(mpesaRest) : '');
+      } else if (totalChanged) {
+        const prevCash = Math.max(0, Math.min(roundedSaleTotal, Math.round(parseFloat(splitCashInput) || 0)));
+        setSplitCashInput(String(prevCash));
+        setSplitMpesaInput(String(Math.max(0, roundedSaleTotal - prevCash)));
+      }
+    }
+    prevSplitSyncRef.current = { method: paymentMethod, total: roundedSaleTotal };
+  }, [paymentMethod, roundedSaleTotal]);
+
+  const handleSplitCashChange = (raw: string) => {
+    const digits = raw.replace(/\D/g, '');
+    setSplitCashInput(digits);
+    const cashVal = digits === '' ? 0 : Math.min(roundedSaleTotal, parseInt(digits, 10) || 0);
+    setSplitMpesaInput(String(Math.max(0, roundedSaleTotal - cashVal)));
+  };
+
+  const handleSplitMpesaChange = (raw: string) => {
+    const digits = raw.replace(/\D/g, '');
+    setSplitMpesaInput(digits);
+    const mpesaVal = digits === '' ? 0 : Math.min(roundedSaleTotal, parseInt(digits, 10) || 0);
+    setSplitCashInput(String(Math.max(0, roundedSaleTotal - mpesaVal)));
+  };
 
   // Credit is authorized if debtor ID is provided AND either:
   // 1. Debtor received SMS and agreed via "YES" reply
@@ -488,21 +639,58 @@ export const SalesLogger: React.FC = React.memo(() => {
     setUnitPrice(baseline.toString());
   };
 
+  const applyQuantity = (nextRaw: number) => {
+    const rounded = Math.max(0, Math.round(nextRaw * 100) / 100);
+    setQuantity(rounded);
+    setQuantityInput(rounded > 0 ? String(rounded) : '');
+  };
+
+  const handleQuantityInputChange = (raw: string) => {
+    const stripped = raw.replace(/[^0-9.]/g, '');
+    const dotIdx = stripped.indexOf('.');
+    const cleaned =
+      dotIdx === -1
+        ? stripped
+        : stripped.slice(0, dotIdx + 1) + stripped.slice(dotIdx + 1).replace(/\./g, '');
+    setQuantityInput(cleaned);
+    if (cleaned === '' || cleaned === '.') {
+      setQuantity(0);
+      return;
+    }
+    const parsed = parseFloat(cleaned);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      setQuantity(Math.round(parsed * 100) / 100);
+    }
+  };
+
+  const handleQuantityInputBlur = () => {
+    if (quantity > 0) {
+      setQuantityInput(String(quantity));
+    } else if (quantityInput.trim() === '.') {
+      setQuantityInput('');
+    }
+  };
+
   const adjustQuantity = (delta: number) => {
-    setQuantity(prev => {
-      const next = Math.round((prev + delta) * 100) / 100;
-      if (next < 0.5) return 0.5;
-      if (availableStock > 0 && next > availableStock) {
-        Alert.alert(
-          'Maximum Stock Limit',
-          isSeller 
-            ? `You only have ${availableStock} nets remaining in your assigned quota.`
-            : `Only ${availableStock} nets remaining in batch stock.`
-        );
-        return availableStock;
-      }
-      return next;
-    });
+    let next: number;
+    if (delta === 1 && quantity < 1) {
+      next = 1;
+    } else if (delta === -1 && quantity <= 1) {
+      next = 0.5;
+    } else {
+      next = Math.max(0.5, Math.round((quantity + delta) * 100) / 100);
+    }
+    if (availableStock > 0 && next > availableStock) {
+      Alert.alert(
+        'Maximum Stock Limit',
+        isSeller
+          ? `You only have ${availableStock} nets remaining in your assigned quota.`
+          : `Only ${availableStock} nets remaining in batch stock.`
+      );
+      applyQuantity(availableStock);
+      return;
+    }
+    applyQuantity(next);
   };
 
   const adjustPrice = (delta: number) => {
@@ -586,8 +774,8 @@ export const SalesLogger: React.FC = React.memo(() => {
 
   const handleSubmitSale = async () => {
     if (isSubmittingSale) return;
-    if (quantity <= 0) {
-      Alert.alert('Invalid Quantity', 'Please specify at least 1 net.');
+    if (quantity < 0.5) {
+      Alert.alert('Invalid Quantity', 'Please enter at least 0.5 nets.');
       return;
     }
 
@@ -685,11 +873,30 @@ export const SalesLogger: React.FC = React.memo(() => {
     }
 
     const normalizedMpesaCode = mpesaCode.trim().toUpperCase();
-    if (paymentMethod === 'MPESA') {
+    if (paymentMethod === 'MPESA' || paymentMethod === 'SPLIT') {
       if (!/^[A-Z0-9]{10}$/.test(normalizedMpesaCode)) {
         Alert.alert(
           'Valid M-Pesa Code Required',
           'Please enter or extract the 10-character M-Pesa confirmation code (e.g. TJ12AB34CD) from the Send Money / Pochi la Biashara SMS.'
+        );
+        return;
+      }
+    }
+
+    const splitCashVal = Math.round(parseFloat(splitCashInput) || 0);
+    const splitMpesaVal = Math.round(parseFloat(splitMpesaInput) || 0);
+    if (paymentMethod === 'SPLIT') {
+      if (splitCashVal <= 0 || splitMpesaVal <= 0) {
+        Alert.alert(
+          'Split Amounts Required',
+          'Both the Cash amount and the M-Pesa amount must be greater than Ksh 0. For full single-method payment, choose CASH or M-PESA.'
+        );
+        return;
+      }
+      if (splitCashVal + splitMpesaVal !== roundedSaleTotal) {
+        Alert.alert(
+          'Split Total Mismatch',
+          `Cash (Ksh ${splitCashVal.toLocaleString()}) + M-Pesa (Ksh ${splitMpesaVal.toLocaleString()}) must equal Ksh ${roundedSaleTotal.toLocaleString()}.`
         );
         return;
       }
@@ -707,6 +914,8 @@ export const SalesLogger: React.FC = React.memo(() => {
         quantityNets: quantity,
         negotiatedUnitPrice: numericPrice,
         paymentMethod,
+        cashAmount: paymentMethod === 'SPLIT' ? splitCashVal : undefined,
+        mpesaAmount: paymentMethod === 'SPLIT' ? splitMpesaVal : undefined,
         buyerName: resolvedBuyerName,
         buyerPhone: buyerPhone.trim() || undefined,
         buyerNationalId: buyerNationalId.trim() || undefined,
@@ -722,7 +931,7 @@ export const SalesLogger: React.FC = React.memo(() => {
         Platform.OS === 'android' &&
         simSmsGatewayEnabled &&
         cleanBuyerPhone.replace(/\D/g, '').length >= 9 &&
-        (paymentMethod === 'MPESA' || paymentMethod === 'CASH');
+        (paymentMethod === 'MPESA' || paymentMethod === 'CASH' || paymentMethod === 'SPLIT');
 
       if (canAutoSendReceipt) {
         const thankYouSms = buildThankYouReceiptSms({
@@ -731,25 +940,37 @@ export const SalesLogger: React.FC = React.memo(() => {
           amountKsh: totalAmount,
           paymentMethod,
           mpesaCode: normalizedMpesaCode || undefined,
+          cashAmountKsh: paymentMethod === 'SPLIT' ? splitCashVal : undefined,
+          mpesaAmountKsh: paymentMethod === 'SPLIT' ? splitMpesaVal : undefined,
+          storeName: storeName || 'The Gem',
         });
         void sendDirectSimSms(normalizeKenyaE164(cleanBuyerPhone), thankYouSms, selectedSimSubId)
           .then(() => incrementSimSmsSent())
           .catch(() => undefined);
       }
 
-      if (paymentMethod === 'MPESA') {
+      if (paymentMethod === 'MPESA' || paymentMethod === 'SPLIT') {
         const customerName = buyerName.trim() || 'Customer';
         const confirmationSms = buildThankYouReceiptSms({
           buyerName: customerName,
           itemDesc: `${quantity} nets of ${gradeText}`,
           amountKsh: totalAmount,
-          paymentMethod: 'M-Pesa',
+          paymentMethod: paymentMethod === 'SPLIT' ? 'SPLIT' : 'M-Pesa',
           mpesaCode: normalizedMpesaCode,
+          cashAmountKsh: paymentMethod === 'SPLIT' ? splitCashVal : undefined,
+          mpesaAmountKsh: paymentMethod === 'SPLIT' ? splitMpesaVal : undefined,
+          storeName: storeName || 'The Gem',
         });
 
         Alert.alert(
-          '✅ M-Pesa Payment Received',
-          `Funds credited directly to Master Account.\nTotal: Ksh ${totalAmount.toLocaleString()}\n\n📲 Official Thank-You Receipt ${canAutoSendReceipt ? 'sent via SIM' : 'ready'} (${buyerPhone || 'Customer'}):\n"${confirmationSms}"`,
+          paymentMethod === 'SPLIT'
+            ? '✅ Split Payment Received (Cash + M-Pesa)'
+            : '✅ M-Pesa Payment Received',
+          `${
+            paymentMethod === 'SPLIT'
+              ? `Cash Drawer: Ksh ${splitCashVal.toLocaleString()} • M-Pesa: Ksh ${splitMpesaVal.toLocaleString()}`
+              : 'Funds credited directly to Master Account.'
+          }\nTotal: Ksh ${totalAmount.toLocaleString()}\n\n📲 Official Thank-You Receipt ${canAutoSendReceipt ? 'sent via SIM' : 'ready'} (${buyerPhone || 'Customer'}):\n"${confirmationSms}"`,
           [{ text: 'OK' }]
         );
       } else if (paymentMethod === 'CREDIT') {
@@ -778,13 +999,15 @@ export const SalesLogger: React.FC = React.memo(() => {
         );
       }
       // Reset fields for next transaction
-      setQuantity(1);
+      applyQuantity(1);
       setBuyerName('');
       setBuyerPhone('');
       setMpesaCode('');
+      setSplitCashInput('');
+      setSplitMpesaInput('');
+      setStkState({ status: 'IDLE' });
       setAutoDetectedNotice(null);
       setBuyerNationalId('');
-      setMpesaCode('');
       setSmsSent(false);
       setBuyerAgreed(false);
       setGuarantorConsentChecked(false);
@@ -876,14 +1099,14 @@ export const SalesLogger: React.FC = React.memo(() => {
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
           <Text style={[styles.fieldLabel, isDarkMode && styles.fieldLabelDark]}>CHOOSE NUMBER OF NETS</Text>
           <Text style={{ fontSize: 11, fontWeight: '700', color: isDarkMode ? '#7DD3FC' : '#0891B2' }}>
-            {isSeller 
-              ? `Assigned: ${availableStock} / ${totalStockForGrade} nets` 
+            {isSeller
+              ? `Assigned: ${availableStock} / ${totalStockForGrade} nets`
               : `Stock Balance: ${availableStock} nets`}
           </Text>
         </View>
         <View style={styles.quantityRow}>
-          <TouchableOpacity 
-            style={styles.qtyAdjustBtn} 
+          <TouchableOpacity
+            style={[styles.qtyAdjustBtn, isDarkMode && styles.qtyAdjustBtnDark]}
             onPress={() => adjustQuantity(-1)}
             activeOpacity={0.7}
           >
@@ -891,43 +1114,93 @@ export const SalesLogger: React.FC = React.memo(() => {
           </TouchableOpacity>
 
           <View style={[styles.qtyDisplayBox, isDarkMode && styles.qtyDisplayBoxDark]}>
-            <Text style={[styles.qtyDisplayText, isDarkMode && { color: '#F0FDFA' }]}>{quantity}</Text>
+            <TextInput
+              style={[styles.qtyInput, isDarkMode && { color: '#F0FDFA' }]}
+              keyboardType="decimal-pad"
+              value={quantityInput}
+              onChangeText={handleQuantityInputChange}
+              onBlur={handleQuantityInputBlur}
+              placeholder="0"
+              placeholderTextColor={isDarkMode ? '#7AB5BC' : '#94A3B8'}
+              selectTextOnFocus
+              returnKeyType="done"
+              maxLength={6}
+            />
             <Text style={[styles.qtyDisplayUnit, isDarkMode && { color: '#7DD3FC' }]}>NETS</Text>
           </View>
 
-          <TouchableOpacity 
-            style={styles.qtyAdjustBtn} 
+          <TouchableOpacity
+            style={[styles.qtyAdjustBtn, isDarkMode && styles.qtyAdjustBtnDark]}
             onPress={() => adjustQuantity(1)}
             activeOpacity={0.7}
           >
             <Ionicons name="add" size={22} color={isDarkMode ? '#7DD3FC' : '#0891B2'} />
           </TouchableOpacity>
+        </View>
 
-          {/* Quick preset buttons */}
-          <View style={styles.presetsRow}>
-            {[0.5, 5, 10, 20].map(val => (
-              <TouchableOpacity 
-                key={val} 
+        {/* Quick Set (0.5 / 1) & Additive Quick-Add (+5, +10, +20, +50) */}
+        <View style={styles.presetsRow}>
+          {[0.5, 1].map((exactVal) => {
+            const isActive = quantity === exactVal;
+            const disabled = availableStock > 0 && exactVal > availableStock;
+            return (
+              <TouchableOpacity
+                key={`set-${exactVal}`}
+                disabled={disabled}
                 style={[
-                  styles.presetPill, 
-                  availableStock > 0 && val > availableStock && { opacity: 0.45 }
-                ]} 
-                activeOpacity={0.7}
-                onPress={() => {
-                  if (availableStock > 0 && val > availableStock) {
-                    setQuantity(availableStock);
-                  } else {
-                    setQuantity(val);
-                  }
-                }}
+                  styles.presetPill,
+                  isDarkMode && styles.presetPillDark,
+                  isActive && styles.presetPillActive,
+                  disabled && { opacity: 0.45 },
+                ]}
+                activeOpacity={0.75}
+                onPress={() =>
+                  applyQuantity(availableStock > 0 ? Math.min(exactVal, availableStock) : exactVal)
+                }
               >
-                <Text style={[styles.presetPillText, isDarkMode && { color: '#7DD3FC' }]}>
-                  {val === 0.5 ? '0.5' : `+${val}`}
+                <Text
+                  style={[
+                    styles.presetPillText,
+                    isDarkMode && { color: '#CFE9EC' },
+                    isActive && styles.textWhite,
+                  ]}
+                >
+                  {exactVal}
                 </Text>
               </TouchableOpacity>
-            ))}
-          </View>
+            );
+          })}
+
+          {[5, 10, 20, 50].map((addVal) => (
+            <TouchableOpacity
+              key={`add-${addVal}`}
+              style={[
+                styles.presetPill,
+                isDarkMode && styles.presetPillDark,
+                availableStock > 0 && quantity >= availableStock && { opacity: 0.45 },
+              ]}
+              activeOpacity={0.75}
+              onPress={() => adjustQuantity(addVal)}
+            >
+              <Text style={[styles.presetPillText, isDarkMode && { color: '#7DD3FC' }]}>
+                +{addVal}
+              </Text>
+            </TouchableOpacity>
+          ))}
         </View>
+
+        {availableStock > 0 && quantity > availableStock && (
+          <Text
+            style={{
+              fontSize: 11.5,
+              fontWeight: '700',
+              color: isDarkMode ? '#FCA5A5' : '#DC2626',
+              marginBottom: THEME.spacing.sm,
+            }}
+          >
+            Exceeds available stock ({availableStock} nets remaining)
+          </Text>
+        )}
 
         {/* Dynamic Negotiated Price */}
         <View style={styles.priceSection}>
@@ -1015,6 +1288,27 @@ export const SalesLogger: React.FC = React.memo(() => {
             </Text>
           </TouchableOpacity>
 
+          {/* Split (Cash + M-Pesa) */}
+          <TouchableOpacity
+            disabled={!isModeEnabled('SPLIT')}
+            style={[
+              styles.paymentTab,
+              isDarkMode && { backgroundColor: '#1B4F55', borderColor: 'rgba(122, 181, 188, 0.45)' },
+              paymentMethod === 'SPLIT' && styles.paymentTabActiveSplit,
+              !isModeEnabled('SPLIT') && { opacity: 0.4 },
+            ]}
+            onPress={() => setPaymentMethod('SPLIT')}
+          >
+            <MaterialCommunityIcons
+              name="call-split"
+              size={16}
+              color={paymentMethod === 'SPLIT' ? '#FFFFFF' : '#4F46E5'}
+            />
+            <Text style={[styles.paymentTabText, isDarkMode && { color: '#CFE9EC' }, paymentMethod === 'SPLIT' && styles.textWhite]}>
+              SPLIT
+            </Text>
+          </TouchableOpacity>
+
           {/* Credit */}
           <TouchableOpacity 
             disabled={!paymentModes.CREDIT}
@@ -1032,10 +1326,83 @@ export const SalesLogger: React.FC = React.memo(() => {
               color={paymentMethod === 'CREDIT' ? '#FFFFFF' : '#D97706'} 
             />
             <Text style={[styles.paymentTabText, isDarkMode && { color: '#CFE9EC' }, paymentMethod === 'CREDIT' && styles.textWhite]}>
-              CREDIT (DENI)
+              CREDIT
             </Text>
           </TouchableOpacity>
         </View>
+
+        {/* Split Amount Breakdown Inputs */}
+        {paymentMethod === 'SPLIT' && (
+          <View
+            style={[
+              styles.auxFields,
+              {
+                backgroundColor: isDarkMode ? '#183C42' : '#EEF2FF',
+                borderWidth: 1,
+                borderColor: isDarkMode ? '#6366F1' : '#C7D2FE',
+                borderRadius: 12,
+                padding: 10,
+                marginBottom: 10,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={[styles.creditSubLabel, { marginBottom: 0, color: isDarkMode ? '#A5B4FC' : '#3730A3' }]}>
+                SPLIT PAYMENT (CASH + M-PESA)
+              </Text>
+              <Text style={{ fontSize: 11, fontWeight: '800', color: isDarkMode ? '#FDE68A' : '#4338CA' }}>
+                Target: Ksh {roundedSaleTotal.toLocaleString()}
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: isDarkMode ? '#CFE9EC' : '#065F46', marginBottom: 4 }}>
+                  CASH PART (KSH)
+                </Text>
+                <TextInput
+                  style={[styles.auxInput, isDarkMode && styles.auxInputDark]}
+                  placeholder="Cash amount"
+                  keyboardType="numeric"
+                  value={splitCashInput}
+                  onChangeText={handleSplitCashChange}
+                  placeholderTextColor={isDarkMode ? '#9AC7CC' : THEME.colors.textMuted}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: isDarkMode ? '#CFE9EC' : '#15803D', marginBottom: 4 }}>
+                  M-PESA PART (KSH)
+                </Text>
+                <TextInput
+                  style={[styles.auxInput, isDarkMode && styles.auxInputDark]}
+                  placeholder="M-Pesa amount"
+                  keyboardType="numeric"
+                  value={splitMpesaInput}
+                  onChangeText={handleSplitMpesaChange}
+                  placeholderTextColor={isDarkMode ? '#9AC7CC' : THEME.colors.textMuted}
+                />
+              </View>
+            </View>
+            {(() => {
+              const cashN = Math.round(parseFloat(splitCashInput) || 0);
+              const mpesaN = Math.round(parseFloat(splitMpesaInput) || 0);
+              const ok = cashN > 0 && mpesaN > 0 && cashN + mpesaN === roundedSaleTotal;
+              return (
+                <Text
+                  style={{
+                    marginTop: 6,
+                    fontSize: 11,
+                    fontWeight: '700',
+                    color: ok ? (isDarkMode ? '#6EE7B7' : '#047857') : (isDarkMode ? '#FCA5A5' : '#DC2626'),
+                  }}
+                >
+                  {ok
+                    ? `✓ Cash Ksh ${cashN.toLocaleString()} + M-Pesa Ksh ${mpesaN.toLocaleString()} = Ksh ${roundedSaleTotal.toLocaleString()}`
+                    : `Cash (${cashN.toLocaleString()}) + M-Pesa (${mpesaN.toLocaleString()}) must equal Ksh ${roundedSaleTotal.toLocaleString()} with both > 0`}
+                </Text>
+              );
+            })()}
+          </View>
+        )}
 
         {/* Customer Name for Cash Sales (auto-assigns unique ID if blank) */}
         {paymentMethod === 'CASH' && (
@@ -1050,13 +1417,41 @@ export const SalesLogger: React.FC = React.memo(() => {
           </View>
         )}
 
-        {/* Additional Customer Fields for M-Pesa (Send Money / Pochi la Biashara) */}
-        {paymentMethod === 'MPESA' && (
+        {/* Additional Customer Fields for M-Pesa or Split (Send Money / Pochi la Biashara) */}
+        {(paymentMethod === 'MPESA' || paymentMethod === 'SPLIT') && (
           <View style={styles.auxFields}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-              <Text style={[styles.creditSubLabel, { marginBottom: 0 }, isDarkMode && { color: '#CFE9EC' }]}>
-                M-PESA (SEND MONEY / POCHI LA BIASHARA)
-              </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexWrap: 'wrap', gap: 4 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <Text style={[styles.creditSubLabel, { marginBottom: 0 }, isDarkMode && { color: '#CFE9EC' }]}>
+                  {paymentMethod === 'SPLIT'
+                    ? `M-PESA LEG (KSH ${Math.round(parseFloat(splitMpesaInput) || 0).toLocaleString()})`
+                    : 'M-PESA (SEND MONEY / POCHI)'}
+                </Text>
+                {stkConfig && (
+                  <View
+                    style={{
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: 6,
+                      backgroundColor: stkConfig.isSandbox ? '#FEF3C7' : '#DCFCE7',
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 9,
+                        fontWeight: '900',
+                        color: stkConfig.isSandbox ? '#92400E' : '#166534',
+                      }}
+                    >
+                      {stkConfig.isSimulation
+                        ? 'DARAJA SANDBOX (SIM)'
+                        : stkConfig.isSandbox
+                          ? 'DARAJA SANDBOX'
+                          : 'DARAJA LIVE'}
+                    </Text>
+                  </View>
+                )}
+              </View>
               <TouchableOpacity
                 onPress={handleRequestSmsCapture}
                 style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
@@ -1211,47 +1606,97 @@ export const SalesLogger: React.FC = React.memo(() => {
               </Text>
             </TouchableOpacity>
             {stkState.status !== 'IDLE' && stkState.message && (
-              <View
-                style={{
-                  marginTop: 6,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  backgroundColor:
-                    stkState.status === 'FAILED'
-                      ? (isDarkMode ? '#3B181C' : '#FEF2F2')
-                      : (isDarkMode ? '#1B4F55' : '#ECFDF5'),
-                  borderColor: stkState.status === 'FAILED' ? '#EF4444' : '#10B981',
-                  borderWidth: 1,
-                  borderRadius: 10,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                }}
-              >
-                <Ionicons
-                  name={
-                    stkState.status === 'COMPLETE'
-                      ? 'checkmark-circle'
-                      : stkState.status === 'FAILED'
-                        ? 'alert-circle'
-                        : 'time-outline'
-                  }
-                  size={14}
-                  color={stkState.status === 'FAILED' ? '#EF4444' : '#10B981'}
-                />
-                <Text
+              <View style={{ marginTop: 6, gap: 6 }}>
+                <View
                   style={{
-                    flex: 1,
-                    fontSize: 11,
-                    fontWeight: '700',
-                    color:
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    backgroundColor:
                       stkState.status === 'FAILED'
-                        ? (isDarkMode ? '#FCA5A5' : '#991B1B')
-                        : (isDarkMode ? '#A7F3D0' : '#065F46'),
+                        ? (isDarkMode ? '#3B181C' : '#FEF2F2')
+                        : (isDarkMode ? '#1B4F55' : '#ECFDF5'),
+                    borderColor: stkState.status === 'FAILED' ? '#EF4444' : '#10B981',
+                    borderWidth: 1,
+                    borderRadius: 10,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
                   }}
                 >
-                  {stkState.message}
-                </Text>
+                  <Ionicons
+                    name={
+                      stkState.status === 'COMPLETE'
+                        ? 'checkmark-circle'
+                        : stkState.status === 'FAILED'
+                          ? 'alert-circle'
+                          : 'time-outline'
+                    }
+                    size={14}
+                    color={stkState.status === 'FAILED' ? '#EF4444' : '#10B981'}
+                  />
+                  <Text
+                    style={{
+                      flex: 1,
+                      fontSize: 11,
+                      fontWeight: '700',
+                      color:
+                        stkState.status === 'FAILED'
+                          ? (isDarkMode ? '#FCA5A5' : '#991B1B')
+                          : (isDarkMode ? '#A7F3D0' : '#065F46'),
+                    }}
+                  >
+                    {stkState.message}
+                  </Text>
+                </View>
+
+                {stkState.status === 'WAITING' && stkState.requestId && stkState.canSimulateCallback && (
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <TouchableOpacity
+                      disabled={simulatingStk}
+                      activeOpacity={0.85}
+                      onPress={() => void handleSimulateStkOutcome('COMPLETE')}
+                      style={{
+                        flex: 1,
+                        backgroundColor: '#059669',
+                        borderRadius: 8,
+                        paddingVertical: 8,
+                        paddingHorizontal: 8,
+                        alignItems: 'center',
+                        opacity: simulatingStk ? 0.65 : 1,
+                      }}
+                    >
+                      <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>
+                        ✓ Simulate Paid (PIN OK)
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      disabled={simulatingStk}
+                      activeOpacity={0.85}
+                      onPress={() => void handleSimulateStkOutcome('FAILED')}
+                      style={{
+                        flex: 1,
+                        backgroundColor: isDarkMode ? '#3B181C' : '#FEE2E2',
+                        borderWidth: 1,
+                        borderColor: '#EF4444',
+                        borderRadius: 8,
+                        paddingVertical: 8,
+                        paddingHorizontal: 8,
+                        alignItems: 'center',
+                        opacity: simulatingStk ? 0.65 : 1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: isDarkMode ? '#FCA5A5' : '#DC2626',
+                          fontSize: 11,
+                          fontWeight: '800',
+                        }}
+                      >
+                        ✕ Simulate Cancel/Fail
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
               </View>
             )}
           </View>
@@ -1642,21 +2087,31 @@ const styles = StyleSheet.create({
   quantityRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: THEME.spacing.md,
+    marginBottom: 8,
     gap: 8,
   },
   qtyAdjustBtn: {
-    width: 38,
+    width: 44,
     height: 44,
-    backgroundColor: 'transparent',
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  qtyAdjustBtnDark: {
+    backgroundColor: '#1B4F55',
+    borderColor: 'rgba(122, 181, 188, 0.45)',
   },
   qtyDisplayBox: {
     flex: 1,
     height: 44,
     backgroundColor: '#F1F5F9',
+    borderWidth: 1.25,
+    borderColor: '#CBD5E1',
     borderRadius: 10,
+    paddingHorizontal: 12,
     flexDirection: 'row',
     justifyContent: 'center',
     alignItems: 'center',
@@ -1664,11 +2119,15 @@ const styles = StyleSheet.create({
   },
   qtyDisplayBoxDark: {
     backgroundColor: '#1B4F55',
+    borderColor: 'rgba(122, 181, 188, 0.5)',
   },
-  qtyDisplayText: {
+  qtyInput: {
+    flex: 1,
+    height: '100%',
     fontSize: 20,
     fontWeight: '800',
     color: THEME.colors.textPrimary,
+    textAlign: 'center',
   },
   qtyDisplayUnit: {
     fontSize: 11,
@@ -1677,16 +2136,32 @@ const styles = StyleSheet.create({
   },
   presetsRow: {
     flexDirection: 'row',
-    gap: 4,
+    flexWrap: 'wrap',
+    gap: 6,
+    marginBottom: THEME.spacing.md,
   },
   presetPill: {
-    backgroundColor: 'transparent',
+    flexGrow: 1,
+    minWidth: 44,
+    backgroundColor: '#ECFEFF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
     paddingHorizontal: 8,
-    paddingVertical: 10,
+    paddingVertical: 8,
     borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  presetPillDark: {
+    backgroundColor: '#1B4F55',
+    borderColor: 'rgba(122, 181, 188, 0.45)',
+  },
+  presetPillActive: {
+    backgroundColor: '#0891B2',
+    borderColor: '#0891B2',
   },
   presetPillText: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '800',
     color: '#0891B2',
   },
@@ -1783,7 +2258,7 @@ const styles = StyleSheet.create({
   },
   paymentMethodRow: {
     flexDirection: 'row',
-    gap: 6,
+    gap: 5,
     marginBottom: THEME.spacing.md,
   },
   paymentTab: {
@@ -1791,8 +2266,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    paddingVertical: 12,
+    gap: 3,
+    paddingVertical: 11,
+    paddingHorizontal: 4,
     borderRadius: 10,
     borderWidth: 1.5,
     borderColor: '#E2E8F0',
@@ -1806,12 +2282,16 @@ const styles = StyleSheet.create({
     backgroundColor: '#16A34A',
     borderColor: '#16A34A',
   },
+  paymentTabActiveSplit: {
+    backgroundColor: '#4F46E5',
+    borderColor: '#4F46E5',
+  },
   paymentTabActiveCredit: {
     backgroundColor: '#D97706',
     borderColor: '#D97706',
   },
   paymentTabText: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: '800',
     color: THEME.colors.textPrimary,
   },

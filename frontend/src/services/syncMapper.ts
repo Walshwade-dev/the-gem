@@ -1,4 +1,5 @@
 import {
+  AccessRequestItem,
   BatchProduct,
   CasualLaborer,
   CreditEntry,
@@ -105,7 +106,12 @@ export interface BackendSyncPayload {
     billedGrams: number;
     unitPricePerNetCents: number;
     totalAmountCents: number;
-    paymentMode: 'CASH' | 'MPESA' | 'CREDIT';
+    paymentMode: 'CASH' | 'MPESA' | 'CREDIT' | 'SPLIT';
+    paymentBreakdown?: {
+      cashAmountCents?: number;
+      mpesaAmountCents?: number;
+      mpesaReceipt?: string | null;
+    } | null;
     status: string;
     isOfflineSynced: boolean;
     createdAt: string;
@@ -222,6 +228,8 @@ export interface BackendSyncPayload {
     acknowledgedAt?: string | null;
   }>;
   isLockedDown: boolean;
+  isDeveloper?: boolean;
+  pendingAccessRequests?: AccessRequestItem[];
   auditEvents?: Array<{
     id: string;
     actorType: string;
@@ -351,15 +359,40 @@ export function mapSyncPayloadToStore(payload: BackendSyncPayload) {
       };
     });
 
-  const paymentBySale = new Map<string, (typeof payload.payments)[number]>();
+  const paymentsBySale = new Map<string, Array<(typeof payload.payments)[number]>>();
   for (const p of payload.payments) {
-    if (p.saleId) paymentBySale.set(p.saleId, p);
+    if (!p.saleId) continue;
+    const arr = paymentsBySale.get(p.saleId) ?? [];
+    arr.push(p);
+    paymentsBySale.set(p.saleId, arr);
   }
 
   const mappedSales: SaleTransaction[] = payload.sales.map((s) => {
     const buyer = s.buyerId ? buyerMap.get(s.buyerId) : undefined;
-    const pay = paymentBySale.get(s.id);
+    const salePayments = paymentsBySale.get(s.id) ?? [];
     const seller = sellerMap.get(s.sellerId);
+    const totalKsh = Math.round(s.totalAmountCents / 100);
+    const cashPayCents = salePayments
+      .filter((p) => p.method === 'CASH')
+      .reduce((sum, p) => sum + p.amountCents, 0);
+    const mpesaPayCents = salePayments
+      .filter((p) => p.method === 'MPESA')
+      .reduce((sum, p) => sum + p.amountCents, 0);
+    const mpesaPay = salePayments.find((p) => p.method === 'MPESA' && p.mpesaReceipt);
+
+    const cashAmount =
+      s.paymentMode === 'CASH'
+        ? totalKsh
+        : s.paymentMode === 'SPLIT'
+          ? Math.round((cashPayCents || s.paymentBreakdown?.cashAmountCents || 0) / 100)
+          : 0;
+    const mpesaAmount =
+      s.paymentMode === 'MPESA'
+        ? totalKsh
+        : s.paymentMode === 'SPLIT'
+          ? Math.round((mpesaPayCents || s.paymentBreakdown?.mpesaAmountCents || 0) / 100)
+          : 0;
+
     return {
       id: s.id,
       batchId: s.batchId,
@@ -371,12 +404,15 @@ export function mapSyncPayloadToStore(payload: BackendSyncPayload) {
       grade: s.grade,
       quantityNets: s.quantityNominalGrams / pkgGrams,
       negotiatedUnitPrice: Math.round(s.unitPricePerNetCents / 100),
-      totalAmount: Math.round(s.totalAmountCents / 100),
+      totalAmount: totalKsh,
       paymentMethod: s.paymentMode,
+      cashAmount,
+      mpesaAmount,
+      mpesaReceiptCode:
+        mpesaPay?.mpesaReceipt ?? s.paymentBreakdown?.mpesaReceipt ?? undefined,
       buyerName: s.buyerName ?? buyer?.fullName,
       buyerPhone: buyer?.phoneE164,
       buyerNationalId: buyer?.nationalId,
-      mpesaReceiptCode: pay?.mpesaReceipt ?? undefined,
       isOfflineSynced: s.isOfflineSynced,
       timestamp: s.createdAt,
     };
@@ -640,6 +676,8 @@ export function mapSyncPayloadToStore(payload: BackendSyncPayload) {
         : (currentSeller?.nationalId ?? ''),
     merchantPolicyAccepted: Boolean(payload.master?.policyAcceptedAt),
     isLockedDown: payload.isLockedDown,
+    isDeveloper: Boolean(payload.isDeveloper),
+    pendingAccessRequests: payload.pendingAccessRequests ?? [],
     currentBatch,
     historicalBatches,
     allocations,

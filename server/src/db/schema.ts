@@ -312,6 +312,12 @@ export const sales = pgTable('sales', {
   unitPricePerNetCents: integer('unit_price_per_net_cents').notNull(),
   totalAmountCents: integer('total_amount_cents').notNull(),
   paymentMode: text('payment_mode').notNull(),
+  paymentBreakdown: jsonb('payment_breakdown').$type<{
+    cashAmountCents?: number;
+    mpesaAmountCents?: number;
+    mpesaReceipt?: string | null;
+    payerPhoneE164?: string | null;
+  } | null>(),
   status: text('status').notNull(),
   isLateSale: boolean('is_late_sale').notNull().default(false),
   isOfflineSynced: boolean('is_offline_synced').notNull().default(false),
@@ -582,7 +588,7 @@ export const mpesaStkRequests = pgTable('mpesa_stk_requests', {
   assignmentId: uuid('assignment_id').references(() => stockAssignments.id),
   initiatedByType: text('initiated_by_type').notNull(),
   initiatedById: uuid('initiated_by_id').notNull(),
-  provider: text('provider').notNull().default('INTASEND'),
+  provider: text('provider').notNull().default('DARAJA_SANDBOX'),
   invoiceId: text('invoice_id').unique(),
   apiRef: text('api_ref').notNull().unique(),
   phoneE164: text('phone_e164').notNull(),
@@ -592,6 +598,22 @@ export const mpesaStkRequests = pgTable('mpesa_stk_requests', {
   failedCode: text('failed_code'),
   failedReason: text('failed_reason'),
   rawResponse: jsonb('raw_response'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const accessRequests = pgTable('access_requests', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  clerkUserId: text('clerk_user_id').notNull().unique(),
+  email: text('email').notNull(),
+  fullName: text('full_name').notNull(),
+  phoneE164: text('phone_e164'),
+  status: text('status').notNull().default('PENDING'),
+  assignedRole: text('assigned_role'),
+  assignedMasterId: uuid('assigned_master_id').references(() => masters.id),
+  decidedBy: uuid('decided_by'),
+  decidedAt: timestamp('decided_at', { withTimezone: true }),
+  rejectionReason: text('rejection_reason'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });

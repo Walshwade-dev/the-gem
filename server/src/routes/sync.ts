@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import {
+  accessRequests,
   assignmentDailyAcknowledgments,
   auditEvents,
   batchProducts,
@@ -25,6 +26,7 @@ import {
   weighSamples,
 } from '../db/schema.js';
 import { createAuthMiddleware } from '../auth/middleware.js';
+import { isDeveloperAccount } from '../auth/developer.js';
 import { getNairobiBusinessDate } from '../utils/time.js';
 import { AppRouteDeps } from './types.js';
 
@@ -263,6 +265,24 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
     const [marketSession] = marketSessionRows;
     const [activeLockdown] = activeLockdownRows;
 
+    const isDeveloper =
+      auth.role === 'MERCHANT' && Boolean(master)
+        ? await isDeveloperAccount(db, config, {
+            masterId: master.id,
+            email: master.email,
+            clerkUserId: master.clerkUserId,
+          })
+        : false;
+
+    const pendingAccessRequests = isDeveloper
+      ? await db
+          .select()
+          .from(accessRequests)
+          .where(eq(accessRequests.status, 'PENDING'))
+          .orderBy(desc(accessRequests.createdAt))
+          .limit(50)
+      : [];
+
     const deletedBatchIds = new Set(
       batchesRaw
         .filter((b) => (b.qualityNotes ?? '').startsWith('[DELETED]'))
@@ -347,6 +367,8 @@ export async function registerSyncRoutes(app: FastifyInstance, deps: AppRouteDep
       weighSamples: weighSampleRows,
       marketSession: marketSession ?? null,
       isLockedDown: Boolean(activeLockdown),
+      isDeveloper,
+      pendingAccessRequests,
       securityEvents: securityEventRows,
       auditEvents: auditEventRows,
     });

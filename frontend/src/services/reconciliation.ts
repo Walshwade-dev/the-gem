@@ -7,6 +7,7 @@ import {
   DailyReconciliation 
 } from '../types';
 import { MARKET_CONFIG } from '../constants/config';
+import { getSaleCashAmount, getSaleMpesaAmount } from '../utils/paymentBreakdown';
 
 export interface ReconciliationInputs {
   batch: TruckBatch;
@@ -57,9 +58,7 @@ export function calculateDailyReconciliation(inputs: ReconciliationInputs): Dail
   const varianceGrade2 = physicalCountGrade2 - expectedRemainingGrade2;
 
   // 2. Financial Drawer Reconciliation - Cash
-  const cashSalesToday = salesToday
-    .filter(s => s.paymentMethod === 'CASH')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  const cashSalesToday = salesToday.reduce((sum, s) => sum + getSaleCashAmount(s), 0);
 
   const cashCreditRepaymentsToday = creditRepaymentsToday
     .filter(r => r.paymentMethod === 'CASH')
@@ -77,9 +76,7 @@ export function calculateDailyReconciliation(inputs: ReconciliationInputs): Dail
   const cashDiscrepancy = actualCashInHand - expectedCashInHand;
 
   // 3. Financial Drawer Reconciliation - M-Pesa
-  const mpesaSalesToday = salesToday
-    .filter(s => s.paymentMethod === 'MPESA')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  const mpesaSalesToday = salesToday.reduce((sum, s) => sum + getSaleMpesaAmount(s), 0);
 
   const mpesaCreditRepaymentsToday = creditRepaymentsToday
     .filter(r => r.paymentMethod === 'MPESA')

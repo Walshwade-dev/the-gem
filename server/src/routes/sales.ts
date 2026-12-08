@@ -62,7 +62,9 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
         quantityNominalGrams: z.number().int().positive(),
         weighedGrams: z.number().int().positive(),
         unitPricePerNetCents: z.number().int().positive(),
-        paymentMode: z.enum(['CASH', 'MPESA', 'CREDIT']),
+        paymentMode: z.enum(['CASH', 'MPESA', 'CREDIT', 'SPLIT']),
+        cashAmountCents: z.number().int().positive().optional(),
+        mpesaAmountCents: z.number().int().positive().optional(),
         mpesaReceipt: z.string().min(4).optional(),
         payerPhoneE164: z.string().optional(),
         buyerName: z.string().optional(),
@@ -99,6 +101,22 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
         return reply.code(400).send({
           error: 'INVALID_MPESA_DETAILS',
           message: 'M-Pesa payment requires a valid 10-character uppercase alphanumeric M-Pesa confirmation code',
+        });
+      }
+    }
+    if (data.paymentMode === 'SPLIT') {
+      if (
+        !data.cashAmountCents ||
+        data.cashAmountCents <= 0 ||
+        !data.mpesaAmountCents ||
+        data.mpesaAmountCents <= 0 ||
+        !data.mpesaReceipt ||
+        !/^[A-Z0-9]{10}$/.test(data.mpesaReceipt)
+      ) {
+        return reply.code(400).send({
+          error: 'INVALID_SPLIT_PAYMENT',
+          message:
+            'Split payment requires positive Cash and M-Pesa amounts plus a valid 10-character M-Pesa confirmation code',
         });
       }
     }
@@ -272,6 +290,28 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
             batchRow.packaging_grams,
             master.roundingRule
           );
+
+          if (
+            data.paymentMode === 'SPLIT' &&
+            (data.cashAmountCents ?? 0) + (data.mpesaAmountCents ?? 0) !== totalAmountCents
+          ) {
+            throw Object.assign(
+              new Error('Cash and M-Pesa split amounts must equal total sale amount'),
+              {
+                statusCode: 400,
+                code: 'SPLIT_AMOUNT_MISMATCH',
+              }
+            );
+          }
+
+          let normalizedPayerPhone: string | null = null;
+          if (data.payerPhoneE164 && data.payerPhoneE164.trim().length > 0) {
+            try {
+              normalizedPayerPhone = normalizeKenyaPhoneToE164(data.payerPhoneE164);
+            } catch {
+              normalizedPayerPhone = null;
+            }
+          }
 
           const listPriceCents =
             data.grade === 'GRADE_1'
@@ -447,6 +487,15 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
               unitPricePerNetCents: data.unitPricePerNetCents,
               totalAmountCents,
               paymentMode: data.paymentMode,
+              paymentBreakdown:
+                data.paymentMode === 'SPLIT'
+                  ? {
+                      cashAmountCents: data.cashAmountCents,
+                      mpesaAmountCents: data.mpesaAmountCents,
+                      mpesaReceipt: data.mpesaReceipt ?? null,
+                      payerPhoneE164: normalizedPayerPhone,
+                    }
+                  : null,
               status: saleStatus,
               isLateSale,
               isOfflineSynced: data.isOfflineSynced,
@@ -530,27 +579,57 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
               });
             }
           } else if (saleStatus === 'CONFIRMED') {
-            // CASH or MPESA payment
-            const normalizedPayerPhone = data.payerPhoneE164
-              ? normalizeKenyaPhoneToE164(data.payerPhoneE164)
-              : null;
-            await tx.insert(payments).values({
-              masterId: auth.masterId,
-              saleId: sale.id,
-              method: data.paymentMode,
-              amountCents: totalAmountCents,
-              mpesaReceipt: data.mpesaReceipt ?? null,
-              payerPhoneE164: normalizedPayerPhone,
-              source: 'MANUAL',
-              recordedByType: auth.actorType,
-              recordedById: auth.userId,
-              businessDate,
-            });
+            if (data.paymentMode === 'SPLIT') {
+              await tx.insert(payments).values([
+                {
+                  masterId: auth.masterId,
+                  saleId: sale.id,
+                  method: 'CASH',
+                  amountCents: data.cashAmountCents!,
+                  mpesaReceipt: null,
+                  payerPhoneE164: null,
+                  source: 'MANUAL',
+                  recordedByType: auth.actorType,
+                  recordedById: auth.userId,
+                  businessDate,
+                },
+                {
+                  masterId: auth.masterId,
+                  saleId: sale.id,
+                  method: 'MPESA',
+                  amountCents: data.mpesaAmountCents!,
+                  mpesaReceipt: data.mpesaReceipt!,
+                  payerPhoneE164: normalizedPayerPhone,
+                  source: 'MANUAL',
+                  recordedByType: auth.actorType,
+                  recordedById: auth.userId,
+                  businessDate,
+                },
+              ]);
+            } else {
+              // CASH or MPESA payment
+              await tx.insert(payments).values({
+                masterId: auth.masterId,
+                saleId: sale.id,
+                method: data.paymentMode,
+                amountCents: totalAmountCents,
+                mpesaReceipt: data.mpesaReceipt ?? null,
+                payerPhoneE164: normalizedPayerPhone,
+                source: 'MANUAL',
+                recordedByType: auth.actorType,
+                recordedById: auth.userId,
+                businessDate,
+              });
+            }
 
             const thankYouPhone = normalizedPayerPhone ?? normalizedBuyerPhone;
             if (thankYouPhone) {
               const amountKsh = (totalAmountCents / 100).toFixed(0);
               const receiptSuffix = data.mpesaReceipt ? ` (Ref: ${data.mpesaReceipt})` : '';
+              const bodyText =
+                data.paymentMode === 'SPLIT'
+                  ? `Thank you for your payment of KSh ${amountKsh} (Cash: KSh ${((data.cashAmountCents ?? 0) / 100).toFixed(0)} + M-Pesa: KSh ${((data.mpesaAmountCents ?? 0) / 100).toFixed(0)}${receiptSuffix}). We appreciate you purchasing from The Gem and truly value doing business with you. You are always welcome back next time!`
+                  : `Thank you for your payment of KSh ${amountKsh} via ${data.paymentMode}${receiptSuffix}. We appreciate you purchasing from The Gem and truly value doing business with you. You are always welcome back next time!`;
               await tx.insert(smsOutbox).values({
                 masterId: auth.masterId,
                 toPhoneE164: thankYouPhone,
@@ -559,9 +638,11 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
                   saleId: sale.id,
                   method: data.paymentMode,
                   amountCents: totalAmountCents,
+                  cashAmountCents: data.cashAmountCents ?? null,
+                  mpesaAmountCents: data.mpesaAmountCents ?? null,
                   mpesaReceipt: data.mpesaReceipt ?? null,
                 },
-                bodyText: `Thank you for your payment of KSh ${amountKsh} via ${data.paymentMode}${receiptSuffix}. - The Gem`,
+                bodyText,
                 status: 'QUEUED',
               });
             }
@@ -675,7 +756,32 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
             actorType: 'MASTER',
             actorId: auth.userId,
           });
-          if (sale.paymentMode !== 'CREDIT') {
+          if (sale.paymentMode === 'SPLIT' && sale.paymentBreakdown?.cashAmountCents && sale.paymentBreakdown?.mpesaAmountCents) {
+            await tx.insert(payments).values([
+              {
+                masterId: auth.masterId,
+                saleId: sale.id,
+                method: 'CASH',
+                amountCents: sale.paymentBreakdown.cashAmountCents,
+                source: 'MANUAL',
+                recordedByType: sale.sellerType,
+                recordedById: sale.sellerId,
+                businessDate: sale.businessDate,
+              },
+              {
+                masterId: auth.masterId,
+                saleId: sale.id,
+                method: 'MPESA',
+                amountCents: sale.paymentBreakdown.mpesaAmountCents,
+                mpesaReceipt: sale.paymentBreakdown.mpesaReceipt ?? null,
+                payerPhoneE164: sale.paymentBreakdown.payerPhoneE164 ?? null,
+                source: 'MANUAL',
+                recordedByType: sale.sellerType,
+                recordedById: sale.sellerId,
+                businessDate: sale.businessDate,
+              },
+            ]);
+          } else if (sale.paymentMode !== 'CREDIT') {
             await tx.insert(payments).values({
               masterId: auth.masterId,
               saleId: sale.id,
@@ -1038,7 +1144,7 @@ export async function registerSalesRoutes(app: FastifyInstance, deps: AppRouteDe
                   amountCents: parsed.data.amountCents,
                   remainingOwedCents: newRemaining,
                 },
-                bodyText: `Thank you for your payment of KSh ${paidKsh} via ${parsed.data.method}. Remaining credit balance: KSh ${remKsh}. - The Gem`,
+                bodyText: `Thank you for your payment of KSh ${paidKsh} via ${parsed.data.method}. Remaining credit balance: KSh ${remKsh}. We appreciate doing business with you at The Gem — you are always welcome back!`,
                 status: 'QUEUED',
               });
             }

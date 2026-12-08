@@ -15,6 +15,7 @@ import * as schema from './db/schema.js';
 import { createClerkTokenVerifier } from './auth/tokens.js';
 import { ConsoleSmsProvider } from './providers/sms.js';
 import { seedMasterDefaults } from './routes/auth.js';
+import { getOrderedMigrationSqls } from './db/migrate.js';
 import { appendStockMovement } from './services/stockLedger.js';
 import { getNairobiBusinessDate } from './utils/time.js';
 
@@ -357,9 +358,10 @@ async function main() {
   const pglite = new PGlite(dataDir);
   await pglite.waitReady;
 
-  const sqlPath = path.join(__dirname, 'db', 'migrations', '0001_init.sql');
-  const sqlText = await fs.readFile(sqlPath, 'utf8');
-  await pglite.exec(sqlText);
+  const migrations = await getOrderedMigrationSqls(path.join(__dirname, 'db', 'migrations'));
+  for (const m of migrations) {
+    await pglite.exec(m.sql);
+  }
   await pglite.exec('ALTER TABLE sales ADD COLUMN IF NOT EXISTS buyer_name text;');
 
   const db = drizzle(pglite, { schema }) as unknown as AppDb;
@@ -375,6 +377,20 @@ async function main() {
     SELLER_JWT_SECRET: process.env.SELLER_JWT_SECRET || 'dev-seller-jwt-secret-change-in-prod-32c',
     SMS_PROVIDER: 'console',
     AFRICASTALKING_SENDER_ID: 'THEGEM',
+    DEVELOPER_EMAILS: process.env.DEVELOPER_EMAILS,
+    DEVELOPER_CLERK_IDS: process.env.DEVELOPER_CLERK_IDS,
+    MPESA_STK_MODE: (process.env.MPESA_STK_MODE as AppConfig['MPESA_STK_MODE']) || 'daraja_sandbox',
+    DARAJA_CONSUMER_KEY: process.env.DARAJA_CONSUMER_KEY,
+    DARAJA_CONSUMER_SECRET: process.env.DARAJA_CONSUMER_SECRET,
+    DARAJA_SHORTCODE: process.env.DARAJA_SHORTCODE || '174379',
+    DARAJA_PARTY_B: process.env.DARAJA_PARTY_B,
+    DARAJA_TRANSACTION_TYPE:
+      (process.env.DARAJA_TRANSACTION_TYPE as AppConfig['DARAJA_TRANSACTION_TYPE']) ||
+      'CustomerPayBillOnline',
+    DARAJA_PASSKEY: process.env.DARAJA_PASSKEY,
+    DARAJA_CALLBACK_URL: process.env.DARAJA_CALLBACK_URL,
+    DARAJA_CALLBACK_TOKEN: process.env.DARAJA_CALLBACK_TOKEN,
+    DARAJA_ACCOUNT_REF: process.env.DARAJA_ACCOUNT_REF || 'THEGEM',
   };
 
   const clerkVerifier = createClerkTokenVerifier(config.CLERK_SECRET_KEY);

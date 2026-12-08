@@ -5,7 +5,7 @@
 // AND comprehensive live staff activity audit logs for Master oversight.
 // ============================================================================
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -47,6 +47,11 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     activityLogs,
     stockDiscrepancyAlerts,
     resolveStockDiscrepancy,
+    isDeveloper,
+    pendingAccessRequests,
+    approveAccessRequest,
+    rejectAccessRequest,
+    syncFromServer,
   } = useAppStore(
     useShallow((s) => ({
       customerCredits: s.customerCredits,
@@ -58,6 +63,11 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
       activityLogs: s.activityLogs,
       stockDiscrepancyAlerts: s.stockDiscrepancyAlerts,
       resolveStockDiscrepancy: s.resolveStockDiscrepancy,
+      isDeveloper: s.isDeveloper,
+      pendingAccessRequests: s.pendingAccessRequests,
+      approveAccessRequest: s.approveAccessRequest,
+      rejectAccessRequest: s.rejectAccessRequest,
+      syncFromServer: s.syncFromServer,
     }))
   );
   const effectiveTruckDay = getEffectiveTruckDay(
@@ -66,8 +76,18 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   );
 
   const [activeTab, setActiveTab] = useState<'ALERTS' | 'AUDIT_LOG'>('ALERTS');
+  const [selectedAuthRoles, setSelectedAuthRoles] = useState<
+    Record<string, 'SELLER' | 'MERCHANT'>
+  >({});
+  const [processingAuthId, setProcessingAuthId] = useState<string | null>(null);
   const isMerchant = role === 'MERCHANT';
   const effectiveTab = isMerchant ? activeTab : 'ALERTS';
+
+  useEffect(() => {
+    if (visible && isDeveloper) {
+      void syncFromServer();
+    }
+  }, [visible, isDeveloper, syncFromServer]);
 
   const pendingCredits = customerCredits.flatMap((c) =>
     c.records
@@ -89,7 +109,9 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
 
   const recentRepayments = creditRepayments.slice(0, 2);
 
+  const devAccessCount = isDeveloper ? (pendingAccessRequests?.length ?? 0) : 0;
   const totalAlertCount =
+    devAccessCount +
     pendingDiscrepancies.length +
     pendingCredits.length +
     (pendingReconciliation ? 1 : 0) +
@@ -204,6 +226,195 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
           {/* Tab 1: Live Alerts */}
           {effectiveTab === 'ALERTS' ? (
             <ScrollView style={styles.scrollList} showsVerticalScrollIndicator={false}>
+              {/* 0. Developer Account Authorization Requests */}
+              {isDeveloper &&
+                (pendingAccessRequests ?? []).map((req) => {
+                  const chosenRole = selectedAuthRoles[req.id] ?? 'SELLER';
+                  const isBusy = processingAuthId === req.id;
+                  const reqDate = new Date(req.createdAt);
+                  const reqTimeLabel = !isNaN(reqDate.getTime())
+                    ? reqDate.toLocaleString('en-KE', {
+                        day: '2-digit',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : '';
+                  return (
+                    <View
+                      key={req.id}
+                      style={[
+                        styles.notifCard,
+                        styles.notifCardCyan,
+                        isDarkMode && styles.notifCardCyanDark,
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.notifIconCircleCyan,
+                          isDarkMode && { backgroundColor: 'rgba(13, 148, 136, 0.25)' },
+                        ]}
+                      >
+                        <Ionicons
+                          name="person-add"
+                          size={18}
+                          color={isDarkMode ? '#5EEAD4' : '#0F766E'}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <View style={styles.notifHeaderRow}>
+                          <Text style={[styles.notifTitleCyan, isDarkMode && { color: '#5EEAD4' }]}>
+                            Account Authorization Request
+                          </Text>
+                          {reqTimeLabel ? <Text style={styles.timeTag}>{reqTimeLabel}</Text> : null}
+                        </View>
+                        <Text style={[styles.notifBodyBold, isDarkMode && { color: '#F0FDFA' }]}>
+                          {req.fullName} ({req.email})
+                        </Text>
+                        <Text style={[styles.notifBody, isDarkMode && { color: '#CFE9EC' }]}>
+                          Choose the role for this user before authorizing access to the APK:
+                        </Text>
+
+                        {/* Role Picker Pills */}
+                        <View style={{ flexDirection: 'row', gap: 6, marginTop: 8 }}>
+                          {(['SELLER', 'MERCHANT'] as const).map((r) => {
+                            const active = chosenRole === r;
+                            return (
+                              <TouchableOpacity
+                                key={r}
+                                onPress={() =>
+                                  setSelectedAuthRoles((prev) => ({ ...prev, [req.id]: r }))
+                                }
+                                activeOpacity={0.8}
+                                style={{
+                                  flex: 1,
+                                  paddingVertical: 6,
+                                  paddingHorizontal: 8,
+                                  borderRadius: 8,
+                                  borderWidth: 1,
+                                  borderColor: active
+                                    ? '#0891B2'
+                                    : (isDarkMode ? '#475569' : '#CBD5E1'),
+                                  backgroundColor: active
+                                    ? (isDarkMode ? '#0E7490' : '#E0F2FE')
+                                    : (isDarkMode ? '#1E293B' : '#FFFFFF'),
+                                  alignItems: 'center',
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: '800',
+                                    color: active
+                                      ? (isDarkMode ? '#FFFFFF' : '#0369A1')
+                                      : (isDarkMode ? '#94A3B8' : '#64748B'),
+                                  }}
+                                >
+                                  {r === 'SELLER' ? 'Sales Agent' : 'Master Admin'}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+
+                        {/* Authorize / Deny Actions */}
+                        <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                          <TouchableOpacity
+                            disabled={isBusy}
+                            activeOpacity={0.85}
+                            onPress={async () => {
+                              setProcessingAuthId(req.id);
+                              try {
+                                const res = await approveAccessRequest(req.id, { role: chosenRole });
+                                Alert.alert(
+                                  res.success ? 'Account Authorized' : 'Authorization Failed',
+                                  res.message
+                                );
+                              } finally {
+                                setProcessingAuthId(null);
+                              }
+                            }}
+                            style={{
+                              flex: 2,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 4,
+                              backgroundColor: '#059669',
+                              borderRadius: 8,
+                              paddingVertical: 8,
+                              opacity: isBusy ? 0.65 : 1,
+                            }}
+                          >
+                            <Ionicons name="checkmark-circle" size={14} color="#FFFFFF" />
+                            <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>
+                              {isBusy ? 'Processing...' : 'Authorize Account'}
+                            </Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            disabled={isBusy}
+                            activeOpacity={0.85}
+                            onPress={() => {
+                              Alert.alert(
+                                'Deny Access Request?',
+                                `Decline APK access for ${req.fullName} (${req.email})?`,
+                                [
+                                  { text: 'Cancel', style: 'cancel' },
+                                  {
+                                    text: 'Deny Access',
+                                    style: 'destructive',
+                                    onPress: async () => {
+                                      setProcessingAuthId(req.id);
+                                      try {
+                                        const res = await rejectAccessRequest(req.id);
+                                        Alert.alert(
+                                          res.success ? 'Request Declined' : 'Action Failed',
+                                          res.message
+                                        );
+                                      } finally {
+                                        setProcessingAuthId(null);
+                                      }
+                                    },
+                                  },
+                                ]
+                              );
+                            }}
+                            style={{
+                              flex: 1,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 4,
+                              backgroundColor: isDarkMode ? '#3B181C' : '#FEE2E2',
+                              borderWidth: 1,
+                              borderColor: '#EF4444',
+                              borderRadius: 8,
+                              paddingVertical: 8,
+                              opacity: isBusy ? 0.65 : 1,
+                            }}
+                          >
+                            <Ionicons
+                              name="close-circle"
+                              size={14}
+                              color={isDarkMode ? '#FCA5A5' : '#DC2626'}
+                            />
+                            <Text
+                              style={{
+                                color: isDarkMode ? '#FCA5A5' : '#DC2626',
+                                fontSize: 11.5,
+                                fontWeight: '800',
+                              }}
+                            >
+                              Deny
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+
               {/* 1. Pending Stock Discrepancies (Urgent alert for Master) */}
               {pendingDiscrepancies.map((disc) => (
                 <View key={disc.id} style={[styles.notifCard, styles.notifCardRed, isDarkMode && styles.notifCardRedDark]}>

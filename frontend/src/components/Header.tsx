@@ -21,23 +21,26 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   onOpenNotifications,
 }) => {
   const insets = useSafeAreaInsets();
-  const { customerCredits, isDarkMode, toggleTheme } = useAppStore(
-    useShallow((s) => ({
-      customerCredits: s.customerCredits,
-      isDarkMode: s.isDarkMode,
-      toggleTheme: s.toggleTheme,
-    }))
-  );
+  const { customerCredits, isDeveloper, pendingAccessRequests, isDarkMode, toggleTheme } =
+    useAppStore(
+      useShallow((s) => ({
+        customerCredits: s.customerCredits,
+        isDeveloper: s.isDeveloper,
+        pendingAccessRequests: s.pendingAccessRequests,
+        isDarkMode: s.isDarkMode,
+        toggleTheme: s.toggleTheme,
+      }))
+    );
 
-  const pendingCreditCount = useMemo(() => {
-    let count = 0;
+  const totalNotifCount = useMemo(() => {
+    let count = isDeveloper ? (pendingAccessRequests?.length ?? 0) : 0;
     for (const c of customerCredits) {
       for (const r of c.records) {
         if (r.approvalStatus === 'PENDING') count += 1;
       }
     }
     return count;
-  }, [customerCredits]);
+  }, [customerCredits, isDeveloper, pendingAccessRequests]);
 
   return (
     <View
@@ -74,9 +77,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             activeOpacity={0.8}
           >
             <Ionicons name="notifications-outline" size={20} color="#FFFFFF" />
-            {pendingCreditCount > 0 && (
+            {totalNotifCount > 0 && (
               <View style={styles.notifBadgeCircle}>
-                <Text style={styles.notifBadgeText}>{pendingCreditCount}</Text>
+                <Text style={styles.notifBadgeText}>{totalNotifCount}</Text>
               </View>
             )}
           </TouchableOpacity>

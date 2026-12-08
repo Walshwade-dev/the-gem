@@ -6,15 +6,29 @@ import { resolvePgSsl } from './pool.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+export async function getOrderedMigrationSqls(
+  migrationsDir = path.join(__dirname, 'migrations')
+): Promise<Array<{ name: string; sql: string }>> {
+  const entries = await fs.readdir(migrationsDir);
+  const sqlFiles = entries.filter((f) => f.endsWith('.sql')).sort((a, b) => a.localeCompare(b));
+  const out: Array<{ name: string; sql: string }> = [];
+  for (const name of sqlFiles) {
+    const sqlText = await fs.readFile(path.join(migrationsDir, name), 'utf8');
+    out.push({ name, sql: sqlText });
+  }
+  return out;
+}
+
 export async function runMigrations(connectionString: string, appRoleName?: string) {
   const pool = new Pool({
     connectionString,
     ssl: resolvePgSsl(connectionString),
   });
   try {
-    const sqlPath = path.join(__dirname, 'migrations', '0001_init.sql');
-    const sqlText = await fs.readFile(sqlPath, 'utf8');
-    await pool.query(sqlText);
+    const migrations = await getOrderedMigrationSqls();
+    for (const m of migrations) {
+      await pool.query(m.sql);
+    }
 
     if (appRoleName) {
       // Grant DML on all tables to appRoleName, then REVOKE UPDATE, DELETE on append-only tables
@@ -38,7 +52,10 @@ export async function runMigrations(connectionString: string, appRoleName?: stri
   }
 }
 
-if (process.argv[1] && process.argv[1].endsWith('migrate.ts')) {
+if (
+  process.argv[1] &&
+  (process.argv[1].endsWith('migrate.ts') || process.argv[1].endsWith('migrate.js'))
+) {
   const url = process.env.MIGRATOR_DATABASE_URL || process.env.DATABASE_URL;
   if (!url) {
     console.error('Missing MIGRATOR_DATABASE_URL or DATABASE_URL');

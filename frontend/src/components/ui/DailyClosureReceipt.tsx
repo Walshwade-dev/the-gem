@@ -18,6 +18,7 @@ import {
   ScrollView,
   Alert,
   Platform,
+  Share,
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useShallow } from 'zustand/react/shallow';
@@ -25,6 +26,7 @@ import { THEME } from '../../constants/theme';
 import { useAppStore } from '../../store/useAppStore';
 import { DailyReconciliation, TruckBatch } from '../../types';
 import { buildDayClosureReceiptSms } from '../../utils/smsTemplates';
+import { getSaleCashAmount, getSaleMpesaAmount } from '../../utils/paymentBreakdown';
 import { normalizeKenyaE164, sendDirectSimSms } from '../../hooks/useSimSmsGateway';
 import {
   computeTruckNccGroups,
@@ -480,17 +482,13 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = React.mem
   // Balance After expenses
   const balanceAfterExpenses = salesAfterCredit - totalExpensesSum;
 
-  // Remittance Breakdown (Cash drawer + M-Pesa till)
+  // Remittance Breakdown (Cash drawer + M-Pesa till, including SPLIT sales)
   const liveCashSales = useMemo(() => {
-    return liveScopedSales
-      .filter((s) => s.paymentMethod === 'CASH')
-      .reduce((sum, s) => sum + s.totalAmount, 0);
+    return liveScopedSales.reduce((sum, s) => sum + getSaleCashAmount(s), 0);
   }, [liveScopedSales]);
 
   const liveMpesaSales = useMemo(() => {
-    return liveScopedSales
-      .filter((s) => s.paymentMethod === 'MPESA')
-      .reduce((sum, s) => sum + s.totalAmount, 0);
+    return liveScopedSales.reduce((sum, s) => sum + getSaleMpesaAmount(s), 0);
   }, [liveScopedSales]);
 
   const cashDeposited = isViewingLive
@@ -1156,70 +1154,204 @@ export const DailyClosureReceipt: React.FC<DailyClosureReceiptProps> = React.mem
           </View>
         )}
 
-        {Platform.OS === 'android' && (
-          <TouchableOpacity
-            disabled={sendingClosureSms}
-            activeOpacity={0.85}
-            onPress={async () => {
-              const target = (masterPhoneNumber || (role === 'MERCHANT' ? currentUserPhone : '')).trim();
-              if (target.replace(/\D/g, '').length < 9) {
-                Alert.alert(
-                  'Master Phone Required',
-                  'Go to Profile -> SIM SMS Setup and enter Master\'s Phone Number first.'
-                );
-                return;
-              }
-              const smsBody = buildDayClosureReceiptSms({
-                sellerName: currentUserName || 'Salesperson',
-                storeName: storeName || 'The Gem',
-                dateText: currentDateText,
-                truckPlate: truckPlatesSummary || primaryScopedBatch?.truckPlate,
-                g1Sold: soldG1,
-                g2Sold: soldG2,
-                grossSales: grossSalesSum,
-                creditTotal: totalCreditSum,
-                expensesTotal: totalExpensesSum,
-                cashInHand: cashDeposited,
-                mpesaDirect,
-                totalRemitted,
-              });
-              setSendingClosureSms(true);
+        {(() => {
+          const effectiveDayNum = isViewingLive
+            ? liveDayNumber
+            : (activeHistoryGroup?.dayNumber || activeRec?.dayNumber || 1);
+
+          const buildFullClosureText = () => {
+            const expenseItems = [
+              ...truckNccGroups.map((g) => ({
+                label: g.label,
+                amount: g.amount,
+                statusText: g.isPaid ? 'PAID' : 'UNPAID',
+              })),
+              {
+                label: 'Watchman',
+                amount: watchmanFee,
+                statusText: isWatchmanPaid ? 'COLLECTED' : 'UNPAID',
+              },
+              {
+                label: 'Sweepers',
+                amount: sweepersFee,
+                statusText: isSweepersPaid ? 'COLLECTED' : 'UNPAID',
+              },
+              ...otherScopedExpenses.map((e) => ({
+                label: e.description || e.category,
+                amount: e.amount,
+                statusText: e.isPaid ? 'PAID' : 'UNPAID',
+              })),
+              ...dailyLaborers.map((l) => ({
+                label: `${l.workerName} (${l.task})`,
+                amount: l.agreedWage,
+                statusText: l.isPaid ? `PAID ${l.paidVia || 'CASH'}` : 'UNPAID',
+              })),
+            ];
+
+            return buildDayClosureReceiptSms({
+              sellerName: currentUserName || 'Salesperson',
+              storeName: storeName || 'The Gem',
+              dateText: currentDateText,
+              dayNumber: effectiveDayNum,
+              isLive: isViewingLive,
+              truckPlate: truckPlatesSummary || primaryScopedBatch?.truckPlate,
+              g1Opening: openingG1,
+              g2Opening: openingG2,
+              g1Closing: closingG1,
+              g2Closing: closingG2,
+              g1Sold: soldG1,
+              g2Sold: soldG2,
+              g1Price: setPriceG1,
+              g2Price: setPriceG2,
+              g1Sales: salesG1,
+              g2Sales: salesG2,
+              grossSales: grossSalesSum,
+              creditEntries: creditEntries.map((c) => ({
+                buyerName: c.buyerName,
+                grade: c.grade,
+                nets: c.nets,
+                unitPrice: c.unitPrice,
+                amount: c.amount,
+                batchLabel: isAggregated ? c.batchLabel : undefined,
+              })),
+              creditTotal: totalCreditSum,
+              salesAfterCredit,
+              expenseItems,
+              expensesTotal: totalExpensesSum,
+              balanceAfterExpenses,
+              cashInHand: cashDeposited,
+              mpesaDirect,
+              totalRemitted,
+              isBalanced,
+              batchRows:
+                isViewingLive && isAggregated
+                  ? batchBreakdownRows.map((b) => ({
+                      label: b.label,
+                      openingG1: b.openingG1,
+                      openingG2: b.openingG2,
+                      closingG1: b.closingG1,
+                      closingG2: b.closingG2,
+                      soldG1: b.soldG1,
+                      soldG2: b.soldG2,
+                      totalSales: b.totalSales,
+                    }))
+                  : undefined,
+            });
+          };
+
+          const handleShareOrCopyClosure = async () => {
+            const smsBody = buildFullClosureText();
+            if (Platform.OS === 'web') {
               try {
-                const e164 = normalizeKenyaE164(target);
-                await sendDirectSimSms(e164, smsBody, selectedSimSubId);
-                incrementSimSmsSent();
-                Alert.alert(
-                  'Day Closure SMS Sent',
-                  `Final Day Closure Receipt sent from your phone SIM to Master (${e164}).`
-                );
-              } catch (err) {
-                Alert.alert(
-                  'SIM Send Failed',
-                  err instanceof Error ? err.message : 'Could not send Day Closure SMS'
-                );
-              } finally {
-                setSendingClosureSms(false);
+                if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                  await navigator.clipboard.writeText(smsBody);
+                  Alert.alert('Copied Full Day Closure Text', smsBody);
+                  return;
+                }
+              } catch {
+                // Fall back to Alert preview below
               }
-            }}
-            style={{
-              marginTop: 10,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 6,
-              backgroundColor: '#0284C7',
-              borderRadius: 10,
-              paddingVertical: 11,
-              paddingHorizontal: 14,
-              opacity: sendingClosureSms ? 0.65 : 1,
-            }}
-          >
-            <Ionicons name="paper-plane-outline" size={16} color="#FFFFFF" />
-            <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '800', letterSpacing: 0.4 }}>
-              {sendingClosureSms ? 'SENDING DAY CLOSURE SMS...' : 'SEND DAY CLOSURE SMS TO MASTER'}
-            </Text>
-          </TouchableOpacity>
-        )}
+              Alert.alert('Full Day Closure Text', smsBody);
+              return;
+            }
+            try {
+              await Share.share({
+                message: smsBody,
+                title: `The Gem Day ${effectiveDayNum} Closure`,
+              });
+            } catch {
+              Alert.alert('Full Day Closure Text', smsBody);
+            }
+          };
+
+          return (
+            <View style={{ marginTop: 10, gap: 8 }}>
+              {Platform.OS === 'android' && (
+                <TouchableOpacity
+                  disabled={sendingClosureSms}
+                  activeOpacity={0.85}
+                  onPress={async () => {
+                    const target = (masterPhoneNumber || (role === 'MERCHANT' ? currentUserPhone : '')).trim();
+                    if (target.replace(/\D/g, '').length < 9) {
+                      Alert.alert(
+                        'Master Phone Required',
+                        'Go to Profile -> SIM SMS Setup and enter Master\'s Phone Number first.'
+                      );
+                      return;
+                    }
+                    const smsBody = buildFullClosureText();
+                    setSendingClosureSms(true);
+                    try {
+                      const e164 = normalizeKenyaE164(target);
+                      await sendDirectSimSms(e164, smsBody, selectedSimSubId);
+                      incrementSimSmsSent();
+                      Alert.alert(
+                        'Day Closure SMS Sent',
+                        `Detailed Day Closure Receipt sent from your phone SIM to Master (${e164}).`
+                      );
+                    } catch (err) {
+                      Alert.alert(
+                        'SIM Send Failed',
+                        err instanceof Error ? err.message : 'Could not send Day Closure SMS'
+                      );
+                    } finally {
+                      setSendingClosureSms(false);
+                    }
+                  }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    backgroundColor: '#0284C7',
+                    borderRadius: 10,
+                    paddingVertical: 11,
+                    paddingHorizontal: 14,
+                    opacity: sendingClosureSms ? 0.65 : 1,
+                  }}
+                >
+                  <Ionicons name="paper-plane-outline" size={16} color="#FFFFFF" />
+                  <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '800', letterSpacing: 0.4 }}>
+                    {sendingClosureSms ? 'SENDING DAY CLOSURE SMS...' : 'SEND DETAILED CLOSURE SMS TO MASTER'}
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                activeOpacity={0.85}
+                onPress={() => void handleShareOrCopyClosure()}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                  backgroundColor: isDarkMode ? '#1B4F55' : '#F1F5F9',
+                  borderWidth: 1,
+                  borderColor: isDarkMode ? '#5EEAD4' : '#0891B2',
+                  borderRadius: 10,
+                  paddingVertical: 10,
+                  paddingHorizontal: 14,
+                }}
+              >
+                <Ionicons
+                  name="document-text-outline"
+                  size={16}
+                  color={isDarkMode ? '#5EEAD4' : '#0891B2'}
+                />
+                <Text
+                  style={{
+                    color: isDarkMode ? '#F0FDFA' : '#0891B2',
+                    fontSize: 12,
+                    fontWeight: '800',
+                    letterSpacing: 0.3,
+                  }}
+                >
+                  SHARE / COPY FULL TEXT CLOSURE
+                </Text>
+              </TouchableOpacity>
+            </View>
+          );
+        })()}
       </View>
     </View>
   );

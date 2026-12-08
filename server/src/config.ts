@@ -18,10 +18,29 @@ const EnvSchema = z.object({
   AFRICASTALKING_USERNAME: z.string().optional(),
   AFRICASTALKING_SENDER_ID: z.string().default('THEGEM'),
   EXPO_PUSH_ACCESS_TOKEN: z.string().optional(),
-  INTASEND_SECRET_KEY: z.string().optional(),
-  INTASEND_PUBLISHABLE_KEY: z.string().optional(),
-  INTASEND_WEBHOOK_CHALLENGE: z.string().optional(),
+  DEVELOPER_EMAILS: z.string().optional(),
+  DEVELOPER_CLERK_IDS: z.string().optional(),
+  MPESA_STK_MODE: z.enum(['daraja_sandbox', 'daraja_production']).default('daraja_sandbox'),
+  DARAJA_CONSUMER_KEY: z.string().optional(),
+  DARAJA_CONSUMER_SECRET: z.string().optional(),
+  DARAJA_SHORTCODE: z.string().default('174379'),
+  DARAJA_PARTY_B: z.string().optional(),
+  DARAJA_TRANSACTION_TYPE: z
+    .enum(['CustomerPayBillOnline', 'CustomerBuyGoodsOnline'])
+    .default('CustomerPayBillOnline'),
+  DARAJA_PASSKEY: z.string().optional(),
+  DARAJA_CALLBACK_URL: z.string().optional(),
+  DARAJA_CALLBACK_TOKEN: z.string().optional(),
+  DARAJA_ACCOUNT_REF: z.string().default('THEGEM'),
 });
+
+export function parseCsvEnv(val?: string): string[] {
+  if (!val) return [];
+  return val
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
 
 export type AppConfig = z.infer<typeof EnvSchema>;
 

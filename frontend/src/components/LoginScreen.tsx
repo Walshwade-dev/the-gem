@@ -22,8 +22,8 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
 import * as AuthSession from 'expo-auth-session';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
-import { useAuth, useSSO } from '@clerk/expo';
-import { useSignIn } from '@clerk/expo/legacy';
+import { useAuth, useClerk, useSSO, useUser } from '@clerk/expo';
+import { useSignIn, useSignUp } from '@clerk/expo/legacy';
 import { THEME } from '../constants/theme';
 import { useAppStore } from '../store/useAppStore';
 
@@ -35,9 +35,17 @@ const ClerkMerchantSignInForm: React.FC<{
   isDarkMode: boolean;
 }> = ({ isDarkMode }) => {
   const { signIn, setActive, isLoaded } = useSignIn();
-  const { isSignedIn } = useAuth();
+  const { isLoaded: isSignUpLoaded } = useSignUp();
+  const { isLoaded: isAuthLoaded, isSignedIn } = useAuth();
+  const { user } = useUser();
+  const clerk = useClerk();
+  const isClerkReady = isAuthLoaded && isLoaded && isSignUpLoaded;
   const { startSSOFlow } = useSSO();
-  const { syncMasterWithClerk } = useAppStore();
+  const {
+    syncMasterWithClerk,
+    accessAuthorizationState,
+    clearAccessAuthorizationState,
+  } = useAppStore();
   const [mode, setMode] = useState<'SIGN_IN' | 'FORGOT_EMAIL' | 'FORGOT_CODE' | 'CLIENT_TRUST_CODE'>('SIGN_IN');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -60,6 +68,12 @@ const ClerkMerchantSignInForm: React.FC<{
 
   const handleGoogleOAuth = async () => {
     setErrorMsg(null);
+    if (!isAuthLoaded) {
+      const msg = 'Authentication is still initializing. Please wait a moment and try again.';
+      setErrorMsg(msg);
+      Alert.alert('Please Wait', msg);
+      return;
+    }
     setSubmitting(true);
     try {
       if (isSignedIn) {
@@ -87,6 +101,13 @@ const ClerkMerchantSignInForm: React.FC<{
           redirectUrl: callbackUrl,
           redirectUrlComplete: `${origin}/`,
         });
+        return;
+      }
+
+      if (!isLoaded || !isSignUpLoaded) {
+        const msg = 'Authentication is still initializing. Please try again in a moment.';
+        setErrorMsg(msg);
+        Alert.alert('Please Wait', msg);
         return;
       }
 
@@ -529,7 +550,161 @@ const ClerkMerchantSignInForm: React.FC<{
 
   return (
     <View style={styles.tabContent}>
-      {errorMsg ? (
+      {accessAuthorizationState ? (
+        <View
+          style={{
+            backgroundColor:
+              accessAuthorizationState.status === 'REJECTED'
+                ? (isDarkMode ? 'rgba(220, 38, 38, 0.16)' : '#FEF2F2')
+                : (isDarkMode ? 'rgba(8, 145, 178, 0.2)' : '#ECFDF5'),
+            borderColor:
+              accessAuthorizationState.status === 'REJECTED'
+                ? (isDarkMode ? '#EF4444' : '#FCA5A5')
+                : (isDarkMode ? '#5EEAD4' : '#0D9488'),
+            borderWidth: 1.25,
+            borderRadius: 14,
+            padding: 14,
+            marginBottom: 14,
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Ionicons
+              name={
+                accessAuthorizationState.status === 'REJECTED'
+                  ? 'lock-closed'
+                  : 'shield-half-outline'
+              }
+              size={20}
+              color={
+                accessAuthorizationState.status === 'REJECTED'
+                  ? (isDarkMode ? '#FCA5A5' : '#DC2626')
+                  : (isDarkMode ? '#5EEAD4' : '#0F766E')
+              }
+            />
+            <Text
+              style={{
+                flex: 1,
+                fontSize: 14,
+                fontWeight: '800',
+                color:
+                  accessAuthorizationState.status === 'REJECTED'
+                    ? (isDarkMode ? '#FCA5A5' : '#991B1B')
+                    : (isDarkMode ? '#F0FDFA' : '#0F766E'),
+              }}
+            >
+              {accessAuthorizationState.status === 'REJECTED'
+                ? 'Account Access Declined'
+                : 'Awaiting Developer Authorization'}
+            </Text>
+          </View>
+
+          {accessAuthorizationState.email ? (
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: '700',
+                color: isDarkMode ? '#CFE9EC' : '#334155',
+              }}
+            >
+              Account: {accessAuthorizationState.fullName ? `${accessAuthorizationState.fullName} (` : ''}
+              {accessAuthorizationState.email}
+              {accessAuthorizationState.fullName ? ')' : ''}
+            </Text>
+          ) : null}
+
+          <Text
+            style={{
+              fontSize: 12.5,
+              lineHeight: 18,
+              color: isDarkMode ? '#E2E8F0' : '#475569',
+            }}
+          >
+            {accessAuthorizationState.message}
+          </Text>
+
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+            {accessAuthorizationState.status === 'PENDING' && (
+              <TouchableOpacity
+                disabled={submitting}
+                activeOpacity={0.85}
+                onPress={async () => {
+                  setErrorMsg(null);
+                  setSubmitting(true);
+                  try {
+                    const synced = await syncMasterWithClerk({
+                      email:
+                        user?.primaryEmailAddress?.emailAddress ??
+                        accessAuthorizationState.email,
+                      fullName:
+                        user?.fullName ?? accessAuthorizationState.fullName,
+                    });
+                    if (!synced.success) {
+                      setErrorMsg(synced.message);
+                    }
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+                style={{
+                  flex: 1,
+                  backgroundColor: '#0891B2',
+                  borderRadius: 10,
+                  paddingVertical: 10,
+                  paddingHorizontal: 10,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: submitting ? 0.65 : 1,
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '800' }}>
+                  {submitting ? 'Checking...' : 'Check Authorization Status'}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity
+              disabled={submitting}
+              activeOpacity={0.85}
+              onPress={async () => {
+                setErrorMsg(null);
+                setSubmitting(true);
+                try {
+                  await clerk.signOut();
+                } catch {
+                  // Clear local gate even if Clerk session was already cleared
+                } finally {
+                  clearAccessAuthorizationState();
+                  setSubmitting(false);
+                }
+              }}
+              style={{
+                flex: 1,
+                backgroundColor: isDarkMode ? '#1E293B' : '#FFFFFF',
+                borderWidth: 1,
+                borderColor: '#CBD5E1',
+                borderRadius: 10,
+                paddingVertical: 10,
+                paddingHorizontal: 10,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text
+                style={{
+                  color: isDarkMode ? '#F8FAFC' : '#334155',
+                  fontSize: 12,
+                  fontWeight: '700',
+                }}
+              >
+                Sign Out / Switch Account
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+
+      {errorMsg && !accessAuthorizationState ? (
         <View
           style={{
             backgroundColor: isDarkMode ? 'rgba(220, 38, 38, 0.16)' : '#FEF2F2',
@@ -550,9 +725,10 @@ const ClerkMerchantSignInForm: React.FC<{
         style={[
           styles.googleOAuthBtn,
           isDarkMode && styles.googleOAuthBtnDark,
+          (submitting || !isClerkReady) && { opacity: 0.65 },
         ]}
         onPress={handleGoogleOAuth}
-        disabled={submitting}
+        disabled={submitting || !isClerkReady}
         activeOpacity={0.82}
       >
         <Ionicons
@@ -566,7 +742,11 @@ const ClerkMerchantSignInForm: React.FC<{
             isDarkMode && { color: '#1F1F1F' },
           ]}
         >
-          {submitting ? 'Connecting to Google...' : 'Continue with Google'}
+          {submitting
+            ? 'Connecting to Google...'
+            : !isClerkReady
+              ? 'Loading sign-in...'
+              : 'Continue with Google'}
         </Text>
       </TouchableOpacity>
 
@@ -624,14 +804,17 @@ const ClerkMerchantSignInForm: React.FC<{
       </View>
 
       <TouchableOpacity
-        style={styles.merchantLoginBtn}
+        style={[
+          styles.merchantLoginBtn,
+          (submitting || !isClerkReady) && { opacity: 0.65 },
+        ]}
         onPress={handleClerkLogin}
-        disabled={submitting}
+        disabled={submitting || !isClerkReady}
         activeOpacity={0.8}
       >
         <Ionicons name="log-in" size={20} color="#FFFFFF" />
         <Text style={styles.merchantLoginBtnText}>
-          {submitting ? 'SIGNING IN...' : 'SIGN IN WITH CLERK'}
+          {submitting ? 'SIGNING IN...' : !isClerkReady ? 'LOADING...' : 'SIGN IN WITH CLERK'}
         </Text>
       </TouchableOpacity>
 
@@ -641,6 +824,29 @@ const ClerkMerchantSignInForm: React.FC<{
       >
         <Text style={styles.demoHelperText}>Forgot Password?</Text>
       </TouchableOpacity>
+
+      {isSignedIn && isClerkReady && (
+        <TouchableOpacity
+          style={[styles.demoHelperRow, { marginTop: 6 }]}
+          disabled={submitting}
+          onPress={async () => {
+            setErrorMsg(null);
+            setSubmitting(true);
+            try {
+              await clerk.signOut();
+              clearAccessAuthorizationState();
+            } catch (err) {
+              setErrorMsg(err instanceof Error ? err.message : 'Unable to sign out.');
+            } finally {
+              setSubmitting(false);
+            }
+          }}
+        >
+          <Text style={[styles.demoHelperText, { color: '#DC2626' }]}>
+            Switch / Sign Out Cached Account
+          </Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 };

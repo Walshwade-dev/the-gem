@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { FastifyInstance } from 'fastify';
-import { and, eq, or } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { AppConfig } from '../config.js';
 import { AppDb } from '../db/pool.js';
@@ -8,6 +8,7 @@ import { mpesaStkRequests } from '../db/schema.js';
 import { ClerkTokenVerifier } from '../auth/tokens.js';
 import { createAuthMiddleware } from '../auth/middleware.js';
 import { writeAuditEvent } from '../services/audit.js';
+import { sendValidationError } from './types.js';
 
 export interface MpesaRouteDeps {
   db: AppDb;
@@ -20,20 +21,21 @@ const StkPushBody = z.object({
   amountKsh: z.number().positive(),
   batchId: z.string().uuid().optional(),
   assignmentId: z.string().uuid().optional(),
+  narrative: z.string().max(40).optional(),
 });
 
-function normalizeKenyaPhone(raw: string): { e164: string; intasend: string } {
+function normalizeKenyaPhone(raw: string): { e164: string; msisdn254: string } {
   const digits = raw.replace(/\D/g, '');
   if (digits.startsWith('254') && digits.length === 12) {
-    return { e164: `+${digits}`, intasend: digits };
+    return { e164: `+${digits}`, msisdn254: digits };
   }
   if ((digits.startsWith('07') || digits.startsWith('01')) && digits.length === 10) {
     const intl = `254${digits.slice(1)}`;
-    return { e164: `+${intl}`, intasend: intl };
+    return { e164: `+${intl}`, msisdn254: intl };
   }
   if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) {
     const intl = `254${digits}`;
-    return { e164: `+${intl}`, intasend: intl };
+    return { e164: `+${intl}`, msisdn254: intl };
   }
   throw Object.assign(new Error('Enter a valid Kenyan phone number (e.g. 0712345678)'), {
     statusCode: 400,
@@ -41,18 +43,137 @@ function normalizeKenyaPhone(raw: string): { e164: string; intasend: string } {
   });
 }
 
-function getIntasendBaseUrl(secretKey: string): string {
-  return secretKey.startsWith('ISSecretKey_test_')
-    ? 'https://sandbox.intasend.com/api/v1'
-    : 'https://payment.intasend.com/api/v1';
+function getDarajaBaseUrl(mode: AppConfig['MPESA_STK_MODE']): string {
+  return mode === 'daraja_sandbox'
+    ? 'https://sandbox.safaricom.co.ke'
+    : 'https://api.safaricom.co.ke';
 }
 
-function mapIntasendState(rawState?: string | null): 'PENDING' | 'PROCESSING' | 'COMPLETE' | 'FAILED' {
-  const upper = (rawState ?? '').toUpperCase();
-  if (upper === 'COMPLETE' || upper === 'COMPLETED') return 'COMPLETE';
-  if (upper === 'FAILED' || upper === 'CANCELLED') return 'FAILED';
-  if (upper === 'PROCESSING') return 'PROCESSING';
-  return 'PENDING';
+function getDarajaTimestampEat(): string {
+  return new Date(Date.now() + 3 * 3600 * 1000)
+    .toISOString()
+    .replace(/[-:TZ.]/g, '')
+    .slice(0, 14);
+}
+
+function buildDarajaCallbackUrl(baseCallbackUrl: string, token?: string): string {
+  const cleanToken = token?.trim();
+  if (!cleanToken) return baseCallbackUrl;
+  const separator = baseCallbackUrl.includes('?') ? '&' : '?';
+  return `${baseCallbackUrl}${separator}token=${encodeURIComponent(cleanToken)}`;
+}
+
+function sanitizeDarajaAccountRef(raw?: string): string {
+  const cleaned = (raw || 'THEGEM').replace(/[^A-Za-z0-9]/g, '').slice(0, 12);
+  return cleaned || 'THEGEM';
+}
+
+function isFetchTimeoutError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === 'TimeoutError' || err.name === 'AbortError' || /timed out|aborted/i.test(err.message))
+  );
+}
+
+function generateSimulatedMpesaReceipt(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  const bytes = crypto.randomBytes(7);
+  for (let i = 0; i < 7; i++) {
+    suffix += alphabet[bytes[i] % alphabet.length];
+  }
+  return `SIM${suffix}`;
+}
+
+export function getStkConfigSummary(config: AppConfig) {
+  const mode = config.MPESA_STK_MODE ?? 'daraja_sandbox';
+  const shortcode = config.DARAJA_SHORTCODE?.trim() || '174379';
+  const transactionType = config.DARAJA_TRANSACTION_TYPE ?? 'CustomerPayBillOnline';
+  const darajaCredentialsConfigured = Boolean(
+    config.DARAJA_CONSUMER_KEY?.trim() &&
+      config.DARAJA_CONSUMER_SECRET?.trim() &&
+      config.DARAJA_PASSKEY?.trim() &&
+      config.DARAJA_CALLBACK_URL?.trim()
+  );
+
+  if (mode === 'daraja_production') {
+    return {
+      mode,
+      provider: 'DARAJA_PRODUCTION',
+      isSandbox: false,
+      isSimulation: false,
+      darajaCredentialsConfigured,
+      canSimulateCallback: false,
+      shortcode,
+      transactionType,
+      configured: darajaCredentialsConfigured,
+    };
+  }
+
+  return {
+    mode: 'daraja_sandbox' as const,
+    provider: darajaCredentialsConfigured ? 'DARAJA_SANDBOX' : 'DARAJA_SANDBOX_SIM',
+    isSandbox: true,
+    isSimulation: !darajaCredentialsConfigured,
+    darajaCredentialsConfigured,
+    canSimulateCallback: true,
+    shortcode,
+    transactionType,
+    configured: true,
+  };
+}
+
+const darajaTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+
+async function fetchDarajaAccessToken(
+  baseUrl: string,
+  consumerKey: string,
+  consumerSecret: string,
+  forceRefresh = false
+): Promise<string> {
+  const cacheKey = `${baseUrl}:${consumerKey}`;
+  if (forceRefresh) {
+    darajaTokenCache.delete(cacheKey);
+  }
+  const cached = darajaTokenCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > Date.now() + 10_000) {
+    return cached.token;
+  }
+
+  const basicAuth = Buffer.from(`${consumerKey}:${consumerSecret}`).toString('base64');
+  const res = await fetch(`${baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+    headers: { Authorization: `Basic ${basicAuth}` },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    expires_in?: string | number;
+    errorMessage?: string;
+  };
+  if (!res.ok || !data.access_token) {
+    throw Object.assign(
+      new Error(data.errorMessage || `Daraja OAuth failed (${res.status})`),
+      { statusCode: res.status === 401 || res.status === 403 ? res.status : 502 }
+    );
+  }
+
+  const expiresInSec = Math.max(120, Number(data.expires_in ?? 3599) || 3599);
+  darajaTokenCache.set(cacheKey, {
+    token: data.access_token,
+    expiresAtMs: Date.now() + (expiresInSec - 60) * 1000,
+  });
+  return data.access_token;
+}
+
+function getProviderCapabilities(provider: string) {
+  const isSimulation = provider === 'DARAJA_SANDBOX_SIM';
+  const isSandbox = isSimulation || provider === 'DARAJA_SANDBOX';
+  return {
+    provider,
+    isSandbox,
+    isSimulation,
+    canSimulateCallback: isSandbox,
+  };
 }
 
 export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRouteDeps): Promise<void> {
@@ -63,59 +184,201 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
     sellerJwtSecret: config.SELLER_JWT_SECRET,
   });
 
-  // POST /mpesa/stk-push — Initiates an IntaSend M-Pesa STK Push to customer phone
+  // GET /mpesa/config — Returns active Safaricom Daraja STK Push mode & sandbox/simulation state
+  app.get('/mpesa/config', { preHandler: [authenticate] }, async (_request, reply) => {
+    return reply.send(getStkConfigSummary(config));
+  });
+
+  // POST /mpesa/stk-push — Initiates Safaricom Daraja STK Push (Sandbox, Sandbox Simulation, or Production)
   app.post('/mpesa/stk-push', { preHandler: [authenticate] }, async (request, reply) => {
     const auth = request.auth!;
-    const body = StkPushBody.parse(request.body);
-    const secretKey = config.INTASEND_SECRET_KEY?.trim();
+    const parsed = StkPushBody.safeParse(request.body);
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+    const body = parsed.data;
 
-    if (!secretKey) {
-      return reply.code(503).send({
-        error: 'MPESA_NOT_CONFIGURED',
-        message: 'IntaSend STK Push is not configured yet. Add INTASEND_SECRET_KEY on the server.',
-      });
-    }
-
+    const cfg = getStkConfigSummary(config);
     const phone = normalizeKenyaPhone(body.phoneNumber);
     const amountKsh = Math.max(1, Math.round(body.amountKsh));
-    const apiRef = `gem-${crypto.randomUUID().slice(0, 12)}`;
-    const baseUrl = getIntasendBaseUrl(secretKey);
+    const apiRef = `GEM-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
 
-    const upstream = await fetch(`${baseUrl}/payment/mpesa-stk-push/`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        amount: amountKsh,
-        phone_number: phone.intasend,
-        api_ref: apiRef,
-      }),
-    });
-
-    const data = (await upstream.json().catch(() => ({}))) as {
-      id?: string;
-      invoice?: {
-        invoice_id?: string;
-        state?: string;
-        mpesa_reference?: string;
+    // Daraja Sandbox Simulation fallback when portal credentials are not yet set
+    if (cfg.isSandbox && cfg.isSimulation) {
+      const ts = getDarajaTimestampEat();
+      const randHex = crypto.randomBytes(4).toString('hex').toUpperCase();
+      const randDigits = String(crypto.randomInt(100000, 999999));
+      const merchantRequestId = `29115-${randDigits}-1`;
+      const checkoutRequestId = `ws_CO_${ts}${randHex}`;
+      const simRaw = {
+        MerchantRequestID: merchantRequestId,
+        CheckoutRequestID: checkoutRequestId,
+        ResponseCode: '0',
+        ResponseDescription: 'Success. Request accepted for processing (Daraja Sandbox Simulation)',
+        CustomerMessage: 'Success. Request accepted for processing',
       };
-      errors?: Array<{ detail?: string }>;
-      detail?: string;
-    };
 
-    if (!upstream.ok) {
-      const detail = data?.errors?.[0]?.detail || data?.detail || 'IntaSend STK Push request failed';
-      return reply.code(502).send({
-        error: 'INTASEND_UPSTREAM_ERROR',
-        message: detail,
+      const [created] = await db
+        .insert(mpesaStkRequests)
+        .values({
+          masterId: auth.masterId,
+          batchId: body.batchId ?? null,
+          assignmentId: body.assignmentId ?? null,
+          initiatedByType: auth.role === 'MERCHANT' ? 'MASTER' : 'SELLER',
+          initiatedById: auth.userId,
+          provider: 'DARAJA_SANDBOX_SIM',
+          invoiceId: checkoutRequestId,
+          apiRef,
+          phoneE164: phone.e164,
+          amountCents: amountKsh * 100,
+          status: 'PENDING',
+          rawResponse: simRaw,
+        })
+        .returning();
+
+      await writeAuditEvent(db, {
+        masterId: auth.masterId,
+        actorType: auth.role === 'MERCHANT' ? 'MASTER' : 'SELLER',
+        actorId: auth.userId,
+        action: 'STK_PUSH_INITIATED',
+        outcome: 'SUCCESS',
+        entityType: 'mpesa_stk_request',
+        entityId: created.id,
+        afterState: {
+          mode: cfg.mode,
+          provider: 'DARAJA_SANDBOX_SIM',
+          checkoutRequestId,
+          merchantRequestId,
+          apiRef,
+          phoneE164: phone.e164,
+          amountKsh,
+          status: 'PENDING',
+        },
+      });
+
+      return reply.code(201).send({
+        requestId: created.id,
+        checkoutRequestId,
+        merchantRequestId,
+        invoiceId: checkoutRequestId,
+        apiRef,
+        status: 'PENDING',
+        mode: cfg.mode,
+        provider: 'DARAJA_SANDBOX_SIM',
+        isSandbox: true,
+        isSimulation: true,
+        canSimulateCallback: true,
+        phoneE164: phone.e164,
+        amountKsh,
+        shortcode: cfg.shortcode,
       });
     }
 
-    const invoiceId = data.invoice?.invoice_id ?? data.id ?? null;
-    const status = mapIntasendState(data.invoice?.state);
+    // Live Safaricom Daraja STK Push (Sandbox with credentials OR Production)
+    const consumerKey = config.DARAJA_CONSUMER_KEY?.trim();
+    const consumerSecret = config.DARAJA_CONSUMER_SECRET?.trim();
+    const passkey = config.DARAJA_PASSKEY?.trim();
+    const callbackUrl = config.DARAJA_CALLBACK_URL?.trim();
+    const shortcode = cfg.shortcode;
+    const partyB = config.DARAJA_PARTY_B?.trim() || shortcode;
+    const transactionType = cfg.transactionType;
 
+    if (!consumerKey || !consumerSecret || !passkey || !callbackUrl) {
+      return reply.code(503).send({
+        error: 'DARAJA_NOT_CONFIGURED',
+        message:
+          'Configure DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_SHORTCODE, DARAJA_PASSKEY, and DARAJA_CALLBACK_URL for live Safaricom Daraja STK Push.',
+      });
+    }
+
+    if (!callbackUrl.startsWith('https://')) {
+      return reply.code(503).send({
+        error: 'DARAJA_INVALID_CALLBACK_URL',
+        message:
+          'DARAJA_CALLBACK_URL must be a public HTTPS URL (e.g. https://the-gem.onrender.com/mpesa/daraja-callback).',
+      });
+    }
+
+    const baseUrl = getDarajaBaseUrl(cfg.mode);
+    const timestamp = getDarajaTimestampEat();
+    const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
+    const callbackUrlWithToken = buildDarajaCallbackUrl(callbackUrl, config.DARAJA_CALLBACK_TOKEN);
+    const accountRef = sanitizeDarajaAccountRef(config.DARAJA_ACCOUNT_REF);
+    const stkPayload = JSON.stringify({
+      BusinessShortCode: shortcode,
+      Password: password,
+      Timestamp: timestamp,
+      TransactionType: transactionType,
+      Amount: amountKsh,
+      PartyA: phone.msisdn254,
+      PartyB: partyB,
+      PhoneNumber: phone.msisdn254,
+      CallBackURL: callbackUrlWithToken,
+      AccountReference: accountRef,
+      TransactionDesc: (body.narrative || 'The Gem Sale').slice(0, 13),
+    });
+
+    const postDarajaStk = (token: string) =>
+      fetch(`${baseUrl}/mpesa/stkpush/v1/processrequest`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: stkPayload,
+        signal: AbortSignal.timeout(30_000),
+      });
+
+    let upstream: Response;
+    try {
+      let accessToken = await fetchDarajaAccessToken(baseUrl, consumerKey, consumerSecret);
+      upstream = await postDarajaStk(accessToken);
+      if (upstream.status === 401) {
+        accessToken = await fetchDarajaAccessToken(baseUrl, consumerKey, consumerSecret, true);
+        upstream = await postDarajaStk(accessToken);
+      }
+    } catch (err) {
+      if (isFetchTimeoutError(err)) {
+        return reply.code(504).send({
+          error: 'DARAJA_TIMEOUT',
+          message: 'Safaricom Daraja timed out while initiating STK Push. Please try again.',
+        });
+      }
+      const errStatus =
+        typeof (err as { statusCode?: number })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 502;
+      return reply.code(errStatus === 401 || errStatus === 403 ? 502 : errStatus).send({
+        error: 'DARAJA_UPSTREAM_ERROR',
+        message: err instanceof Error ? err.message : 'Unable to reach Safaricom Daraja',
+      });
+    }
+
+    const data = (await upstream.json().catch(() => ({}))) as {
+      CheckoutRequestID?: string;
+      MerchantRequestID?: string;
+      ResponseCode?: string;
+      ResponseDescription?: string;
+      CustomerMessage?: string;
+      errorMessage?: string;
+    };
+
+    if (!upstream.ok || (data.ResponseCode && data.ResponseCode !== '0')) {
+      const statusReason =
+        upstream.status === 401
+          ? 'Invalid Daraja OAuth credentials (401)'
+          : upstream.status === 403
+            ? 'Daraja permission denied — check app API scopes (403)'
+            : undefined;
+      return reply.code(502).send({
+        error: 'DARAJA_UPSTREAM_ERROR',
+        message:
+          data.errorMessage ||
+          data.ResponseDescription ||
+          statusReason ||
+          'Safaricom Daraja STK Push request failed',
+      });
+    }
+
+    const checkoutRequestId = data.CheckoutRequestID ?? data.MerchantRequestID ?? apiRef;
     const [created] = await db
       .insert(mpesaStkRequests)
       .values({
@@ -124,13 +387,12 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
         assignmentId: body.assignmentId ?? null,
         initiatedByType: auth.role === 'MERCHANT' ? 'MASTER' : 'SELLER',
         initiatedById: auth.userId,
-        provider: 'INTASEND',
-        invoiceId,
+        provider: cfg.provider,
+        invoiceId: checkoutRequestId,
         apiRef,
         phoneE164: phone.e164,
         amountCents: amountKsh * 100,
-        status,
-        mpesaReceipt: data.invoice?.mpesa_reference ?? null,
+        status: 'PENDING',
         rawResponse: data,
       })
       .returning();
@@ -144,25 +406,36 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
       entityType: 'mpesa_stk_request',
       entityId: created.id,
       afterState: {
-        invoiceId,
+        mode: cfg.mode,
+        provider: cfg.provider,
+        checkoutRequestId,
+        merchantRequestId: data.MerchantRequestID ?? null,
         apiRef,
         phoneE164: phone.e164,
         amountKsh,
-        status,
+        status: 'PENDING',
       },
     });
 
     return reply.code(201).send({
       requestId: created.id,
-      invoiceId,
+      checkoutRequestId,
+      merchantRequestId: data.MerchantRequestID ?? null,
+      invoiceId: checkoutRequestId,
       apiRef,
-      status,
+      status: 'PENDING',
+      mode: cfg.mode,
+      provider: cfg.provider,
+      isSandbox: cfg.isSandbox,
+      isSimulation: false,
+      canSimulateCallback: cfg.canSimulateCallback,
       phoneE164: phone.e164,
       amountKsh,
+      shortcode,
     });
   });
 
-  // GET /mpesa/stk-status/:id — Polls IntaSend status and returns latest STK state & M-Pesa receipt
+  // GET /mpesa/stk-status/:id — Polls Safaricom Daraja STK Query or returns DB state for simulation
   app.get('/mpesa/stk-status/:id', { preHandler: [authenticate] }, async (request, reply) => {
     const auth = request.auth!;
     const { id } = request.params as { id: string };
@@ -177,70 +450,111 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'STK request not found' });
     }
 
-    const secretKey = config.INTASEND_SECRET_KEY?.trim();
-    if ((row.status === 'PENDING' || row.status === 'PROCESSING') && row.invoiceId && secretKey) {
-      try {
-        const baseUrl = getIntasendBaseUrl(secretKey);
-        const upstream = await fetch(`${baseUrl}/payment/status/`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${secretKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ invoice_id: row.invoiceId }),
-        });
+    const caps = getProviderCapabilities(row.provider);
+    const activeCfg = getStkConfigSummary(config);
 
-        if (upstream.ok) {
-          const data = (await upstream.json().catch(() => ({}))) as {
-            invoice?: {
-              state?: string;
-              mpesa_reference?: string | null;
-              failed_code?: string | null;
-              failed_reason?: string | null;
+    if (
+      !caps.isSimulation &&
+      (row.status === 'PENDING' || row.status === 'PROCESSING') &&
+      row.invoiceId
+    ) {
+      const consumerKey = config.DARAJA_CONSUMER_KEY?.trim();
+      const consumerSecret = config.DARAJA_CONSUMER_SECRET?.trim();
+      const passkey = config.DARAJA_PASSKEY?.trim();
+      const shortcode = config.DARAJA_SHORTCODE?.trim() || '174379';
+      if (consumerKey && consumerSecret && passkey) {
+        try {
+          const baseUrl = getDarajaBaseUrl(
+            row.provider === 'DARAJA_SANDBOX' ? 'daraja_sandbox' : 'daraja_production'
+          );
+          const accessToken = await fetchDarajaAccessToken(baseUrl, consumerKey, consumerSecret);
+          const timestamp = getDarajaTimestampEat();
+          const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
+
+          const upstream = await fetch(`${baseUrl}/mpesa/stkpushquery/v1/query`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              BusinessShortCode: shortcode,
+              Password: password,
+              Timestamp: timestamp,
+              CheckoutRequestID: row.invoiceId,
+            }),
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (upstream.ok) {
+            const data = (await upstream.json().catch(() => ({}))) as {
+              ResultCode?: string | number;
+              ResultDesc?: string;
+              MpesaReceiptNumber?: string;
             };
-          };
-          const nextStatus = mapIntasendState(data.invoice?.state);
-          const nextReceipt = data.invoice?.mpesa_reference ?? row.mpesaReceipt;
-          const nextFailedCode = data.invoice?.failed_code ?? row.failedCode;
-          const nextFailedReason = data.invoice?.failed_reason ?? row.failedReason;
+            const rc = data.ResultCode !== undefined ? String(data.ResultCode) : undefined;
+            if (rc === '0') {
+              const [updated] = await db
+                .update(mpesaStkRequests)
+                .set({
+                  status: 'COMPLETE',
+                  mpesaReceipt: data.MpesaReceiptNumber ?? row.mpesaReceipt,
+                  rawResponse: data,
+                  updatedAt: new Date(),
+                })
+                .where(eq(mpesaStkRequests.id, row.id))
+                .returning();
 
-          if (
-            nextStatus !== row.status ||
-            nextReceipt !== row.mpesaReceipt ||
-            nextFailedReason !== row.failedReason
-          ) {
-            const [updated] = await db
-              .update(mpesaStkRequests)
-              .set({
-                status: nextStatus,
-                mpesaReceipt: nextReceipt,
-                failedCode: nextFailedCode,
-                failedReason: nextFailedReason,
-                rawResponse: data,
-                updatedAt: new Date(),
-              })
-              .where(eq(mpesaStkRequests.id, row.id))
-              .returning();
+              return reply.send({
+                requestId: updated.id,
+                checkoutRequestId: updated.invoiceId,
+                invoiceId: updated.invoiceId,
+                status: updated.status,
+                mpesaReceipt: updated.mpesaReceipt,
+                failedCode: updated.failedCode,
+                failedReason: updated.failedReason,
+                phoneE164: updated.phoneE164,
+                amountKsh: Math.round(updated.amountCents / 100),
+                mode: activeCfg.mode,
+                ...caps,
+              });
+            }
+            if (rc && rc !== '500.001.1001' && rc !== '500.001.1000') {
+              const [updated] = await db
+                .update(mpesaStkRequests)
+                .set({
+                  status: 'FAILED',
+                  failedCode: rc,
+                  failedReason: data.ResultDesc ?? 'M-Pesa request failed',
+                  rawResponse: data,
+                  updatedAt: new Date(),
+                })
+                .where(eq(mpesaStkRequests.id, row.id))
+                .returning();
 
-            return reply.send({
-              requestId: updated.id,
-              invoiceId: updated.invoiceId,
-              status: updated.status,
-              mpesaReceipt: updated.mpesaReceipt,
-              failedCode: updated.failedCode,
-              failedReason: updated.failedReason,
-              phoneE164: updated.phoneE164,
-              amountKsh: Math.round(updated.amountCents / 100),
-            });
+              return reply.send({
+                requestId: updated.id,
+                checkoutRequestId: updated.invoiceId,
+                invoiceId: updated.invoiceId,
+                status: updated.status,
+                mpesaReceipt: updated.mpesaReceipt,
+                failedCode: updated.failedCode,
+                failedReason: updated.failedReason,
+                phoneE164: updated.phoneE164,
+                amountKsh: Math.round(updated.amountCents / 100),
+                mode: activeCfg.mode,
+                ...caps,
+              });
+            }
           }
+        } catch {
+          // Return current DB state if Daraja query is still pending
         }
-      } catch {
-        // Return current DB state if upstream poll temporarily fails
       }
     }
 
     return reply.send({
       requestId: row.id,
+      checkoutRequestId: row.invoiceId,
       invoiceId: row.invoiceId,
       status: row.status,
       mpesaReceipt: row.mpesaReceipt,
@@ -248,53 +562,196 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
       failedReason: row.failedReason,
       phoneE164: row.phoneE164,
       amountKsh: Math.round(row.amountCents / 100),
+      mode: activeCfg.mode,
+      ...caps,
     });
   });
 
-  // POST /mpesa/intasend-webhook — Receives IntaSend payment callbacks with challenge verification
-  app.post('/mpesa/intasend-webhook', async (request, reply) => {
-    const expectedChallenge = config.INTASEND_WEBHOOK_CHALLENGE?.trim();
-    const payload = (request.body ?? {}) as {
-      challenge?: string;
-      invoice_id?: string;
-      api_ref?: string;
-      state?: string;
-      mpesa_reference?: string;
-      failed_code?: string;
-      failed_reason?: string;
-    };
+  // POST /mpesa/stk-simulate/:id — Simulates Daraja callback in Daraja Sandbox modes only
+  app.post('/mpesa/stk-simulate/:id', { preHandler: [authenticate] }, async (request, reply) => {
+    const auth = request.auth!;
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({
+        outcome: z.enum(['COMPLETE', 'FAILED']),
+        mpesaReceipt: z
+          .string()
+          .regex(/^[A-Z0-9]{10}$/)
+          .optional(),
+        reason: z.string().optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
 
-    if (!expectedChallenge || !payload.challenge || payload.challenge !== expectedChallenge) {
-      return reply.code(403).send({ error: 'INVALID_CHALLENGE', message: 'Invalid webhook challenge' });
+    const [row] = await db
+      .select()
+      .from(mpesaStkRequests)
+      .where(and(eq(mpesaStkRequests.id, id), eq(mpesaStkRequests.masterId, auth.masterId)))
+      .limit(1);
+
+    if (!row) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: 'STK request not found' });
     }
 
-    const matchConditions = [
-      payload.invoice_id ? eq(mpesaStkRequests.invoiceId, payload.invoice_id) : undefined,
-      payload.api_ref ? eq(mpesaStkRequests.apiRef, payload.api_ref) : undefined,
-    ].filter((c): c is NonNullable<typeof c> => Boolean(c));
+    const caps = getProviderCapabilities(row.provider);
+    if (!caps.canSimulateCallback) {
+      return reply.code(403).send({
+        error: 'SIMULATION_NOT_ALLOWED_IN_PRODUCTION',
+        message: 'Simulated Daraja STK callbacks are disabled in live production mode.',
+      });
+    }
 
-    if (matchConditions.length > 0) {
+    const isSuccess = parsed.data.outcome === 'COMPLETE';
+    const nextReceipt = isSuccess
+      ? (parsed.data.mpesaReceipt ?? generateSimulatedMpesaReceipt())
+      : null;
+    const nextFailedCode = isSuccess ? null : '1032';
+    const nextFailedReason = isSuccess
+      ? null
+      : (parsed.data.reason ?? 'Request cancelled by user (Daraja Sandbox Simulation)');
+
+    const simulatedDarajaCallback = {
+      Body: {
+        stkCallback: {
+          MerchantRequestID:
+            (row.rawResponse as { MerchantRequestID?: string } | null)?.MerchantRequestID ??
+            `29115-000001-1`,
+          CheckoutRequestID: row.invoiceId,
+          ResultCode: isSuccess ? 0 : 1032,
+          ResultDesc: isSuccess
+            ? 'The service request is processed successfully.'
+            : (nextFailedReason ?? 'Request cancelled by user'),
+          ...(isSuccess
+            ? {
+                CallbackMetadata: {
+                  Item: [
+                    { Name: 'Amount', Value: Math.round(row.amountCents / 100) },
+                    { Name: 'MpesaReceiptNumber', Value: nextReceipt },
+                    { Name: 'TransactionDate', Value: Number(getDarajaTimestampEat()) },
+                    { Name: 'PhoneNumber', Value: Number(row.phoneE164.replace(/\D/g, '')) },
+                  ],
+                },
+              }
+            : {}),
+        },
+      },
+    };
+
+    const [updated] = await db
+      .update(mpesaStkRequests)
+      .set({
+        status: parsed.data.outcome,
+        mpesaReceipt: nextReceipt ?? row.mpesaReceipt,
+        failedCode: nextFailedCode,
+        failedReason: nextFailedReason,
+        rawResponse: simulatedDarajaCallback,
+        updatedAt: new Date(),
+      })
+      .where(eq(mpesaStkRequests.id, row.id))
+      .returning();
+
+    await writeAuditEvent(db, {
+      masterId: auth.masterId,
+      actorType: auth.role === 'MERCHANT' ? 'MASTER' : 'SELLER',
+      actorId: auth.userId,
+      action: 'DARAJA_STK_SIMULATED',
+      outcome: 'SUCCESS',
+      entityType: 'mpesa_stk_request',
+      entityId: updated.id,
+      afterState: {
+        checkoutRequestId: updated.invoiceId,
+        status: updated.status,
+        mpesaReceipt: updated.mpesaReceipt,
+        failedReason: updated.failedReason,
+      },
+    });
+
+    return reply.send({
+      requestId: updated.id,
+      checkoutRequestId: updated.invoiceId,
+      invoiceId: updated.invoiceId,
+      status: updated.status,
+      mpesaReceipt: updated.mpesaReceipt,
+      failedCode: updated.failedCode,
+      failedReason: updated.failedReason,
+      phoneE164: updated.phoneE164,
+      amountKsh: Math.round(updated.amountCents / 100),
+      ...caps,
+    });
+  });
+
+  // POST /mpesa/daraja-callback — Public webhook URL for Safaricom Daraja STK Push callbacks
+  app.post('/mpesa/daraja-callback', async (request, reply) => {
+    const expectedToken = config.DARAJA_CALLBACK_TOKEN?.trim();
+    if (expectedToken) {
+      const provided = (request.query as { token?: string } | undefined)?.token;
+      if (!provided || provided !== expectedToken) {
+        return reply.code(403).send({ error: 'INVALID_CALLBACK_TOKEN' });
+      }
+    }
+
+    const payload = (request.body ?? {}) as {
+      Body?: {
+        stkCallback?: {
+          MerchantRequestID?: string;
+          CheckoutRequestID?: string;
+          ResultCode?: number;
+          ResultDesc?: string;
+          CallbackMetadata?: {
+            Item?: Array<{ Name?: string; Value?: string | number }>;
+          };
+        };
+      };
+    };
+
+    const cb = payload?.Body?.stkCallback;
+    const checkoutId = cb?.CheckoutRequestID;
+    if (checkoutId) {
       const [existing] = await db
         .select()
         .from(mpesaStkRequests)
-        .where(matchConditions.length > 1 ? or(...matchConditions) : matchConditions[0])
+        .where(eq(mpesaStkRequests.invoiceId, checkoutId))
         .limit(1);
 
       if (existing) {
+        const resultCode = cb.ResultCode ?? -1;
+        const receiptItem = cb.CallbackMetadata?.Item?.find(
+          (i) => i.Name === 'MpesaReceiptNumber'
+        );
+        const receipt = receiptItem?.Value ? String(receiptItem.Value).toUpperCase() : null;
+        const nextStatus = resultCode === 0 ? 'COMPLETE' : 'FAILED';
+
         await db
           .update(mpesaStkRequests)
           .set({
-            status: mapIntasendState(payload.state),
-            mpesaReceipt: payload.mpesa_reference ?? existing.mpesaReceipt,
-            failedCode: payload.failed_code ?? existing.failedCode,
-            failedReason: payload.failed_reason ?? existing.failedReason,
+            status: nextStatus,
+            mpesaReceipt: resultCode === 0 ? (receipt ?? existing.mpesaReceipt) : existing.mpesaReceipt,
+            failedCode: resultCode === 0 ? null : String(resultCode),
+            failedReason:
+              resultCode === 0 ? null : (cb.ResultDesc ?? 'Daraja transaction failed'),
             rawResponse: payload,
             updatedAt: new Date(),
           })
           .where(eq(mpesaStkRequests.id, existing.id));
+
+        await writeAuditEvent(db, {
+          masterId: existing.masterId,
+          actorType: 'SYSTEM',
+          actorRole: 'SYSTEM',
+          action: 'DARAJA_STK_CALLBACK',
+          outcome: resultCode === 0 ? 'SUCCESS' : 'FAILED',
+          entityType: 'mpesa_stk_request',
+          entityId: existing.id,
+          afterState: {
+            checkoutRequestId: checkoutId,
+            resultCode,
+            status: nextStatus,
+            mpesaReceipt: receipt,
+          },
+        });
       }
     }
 
-    return reply.code(200).send({ ok: true });
+    return reply.code(200).send({ ResultCode: 0, ResultDesc: 'Accepted' });
   });
 }

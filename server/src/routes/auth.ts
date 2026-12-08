@@ -4,6 +4,7 @@ import { Webhook } from 'svix';
 import { z } from 'zod';
 import { createClerkClient } from '@clerk/backend';
 import {
+  accessRequests,
   devices,
   expenseCategories,
   masters,
@@ -30,6 +31,11 @@ import {
   verifyPassphrase,
 } from '../auth/tokens.js';
 import { createAuthMiddleware, requireMaster, requireStepUpMfa } from '../auth/middleware.js';
+import {
+  getPrimaryDeveloperMaster,
+  isDeveloperAccount,
+  isDeveloperIdentity,
+} from '../auth/developer.js';
 import { normalizeKenyaPhoneToE164 } from '../utils/phone.js';
 import { getNairobiBusinessDate } from '../utils/time.js';
 import { writeAuditEvent } from '../services/audit.js';
@@ -164,216 +170,474 @@ export async function registerAuthRoutes(app: FastifyInstance, deps: AppRouteDep
       return reply.send({ role: 'SELLER', salesperson: seller });
     }
 
-    // 2. Check if Clerk public metadata defines role === 'SELLER'
-    if (config.CLERK_SECRET_KEY) {
-      try {
-        const clerk = createClerkClient({ secretKey: config.CLERK_SECRET_KEY });
-        const clerkUser = await clerk.users.getUser(verified.clerkUserId);
-        const metaRole = (clerkUser.publicMetadata as { role?: string })?.role;
-        const metaMasterId = (clerkUser.publicMetadata as { masterId?: string })?.masterId;
-        if (metaRole === 'SELLER') {
-          let targetMasterId = metaMasterId;
-          if (!targetMasterId) {
-            const [anyMaster] = await db.select({ id: masters.id }).from(masters).limit(1);
-            targetMasterId = anyMaster?.id;
-          }
-          if (targetMasterId) {
-            const [createdSeller] = await db
-              .insert(salespeople)
-              .values({
-                masterId: targetMasterId,
-                clerkUserId: verified.clerkUserId,
-                email: parsed.data.email ?? `${verified.clerkUserId}@clerk.local`,
-                fullName:
-                  parsed.data.fullName ??
-                  ([clerkUser.firstName, clerkUser.lastName].filter(Boolean).join(' ') ||
-                    'Sales Agent'),
-                phoneE164: parsed.data.phoneE164
-                  ? normalizeKenyaPhoneToE164(parsed.data.phoneE164)
-                  : `+2547${Math.floor(10000000 + Math.random() * 90000000)}`,
-                status: 'ACTIVE',
-              })
-              .returning();
-            return reply.send({ role: 'SELLER', salesperson: createdSeller });
-          }
-        }
-      } catch {
-        // Fallback to master sync
-      }
-    }
-
-    // 3. User is a Master Admin (MERCHANT)
+    // 2. Check if user is an existing Master Admin (MERCHANT) — preserves all current users
     const [existing] = await db
       .select()
       .from(masters)
       .where(eq(masters.clerkUserId, verified.clerkUserId))
       .limit(1);
 
-    let master = existing;
-    if (!master) {
+    if (existing) {
+      let master = existing;
+      if (parsed.data.fullName || parsed.data.storeName || parsed.data.email) {
+        const [updated] = await db
+          .update(masters)
+          .set({
+            email: parsed.data.email ?? master.email,
+            fullName: parsed.data.fullName ?? master.fullName,
+            storeName: parsed.data.storeName ?? master.storeName,
+          })
+          .where(eq(masters.id, master.id))
+          .returning();
+        master = updated;
+      }
+      return reply.send({ role: 'MERCHANT', master });
+    }
+
+    // 3. New Clerk user — resolve profile and enforce Developer Authorization Gate
+    let resolvedEmail = parsed.data.email ?? verified.email;
+    let resolvedFullName = parsed.data.fullName;
+    let metaRole: string | undefined;
+    let metaMasterId: string | undefined;
+
+    if (config.CLERK_SECRET_KEY) {
+      try {
+        const clerk = createClerkClient({ secretKey: config.CLERK_SECRET_KEY });
+        const clerkUser = await clerk.users.getUser(verified.clerkUserId);
+        metaRole = (clerkUser.publicMetadata as { role?: string })?.role;
+        metaMasterId = (clerkUser.publicMetadata as { masterId?: string })?.masterId;
+        const primaryClerkEmail =
+          clerkUser.emailAddresses?.find((e) => e.id === clerkUser.primaryEmailAddressId)
+            ?.emailAddress ?? clerkUser.emailAddresses?.[0]?.emailAddress;
+        if (!resolvedEmail && primaryClerkEmail) {
+          resolvedEmail = primaryClerkEmail;
+        }
+        if (!resolvedFullName) {
+          const joined = [clerkUser.firstName, clerkUser.lastName].filter(Boolean).join(' ').trim();
+          if (joined) resolvedFullName = joined;
+        }
+      } catch {
+        // Fallback to token/body values if Clerk Admin lookup is unavailable
+      }
+    }
+
+    const finalEmail = (resolvedEmail ?? `${verified.clerkUserId}@clerk.local`).trim().toLowerCase();
+    const finalFullName = (resolvedFullName ?? 'The Gem User').trim();
+
+    // Support legacy pre-authorized seller metadata when masterId is explicitly bound
+    if (metaRole === 'SELLER' && metaMasterId) {
+      const [createdSeller] = await db
+        .insert(salespeople)
+        .values({
+          masterId: metaMasterId,
+          clerkUserId: verified.clerkUserId,
+          email: finalEmail,
+          fullName: finalFullName,
+          phoneE164: parsed.data.phoneE164
+            ? normalizeKenyaPhoneToE164(parsed.data.phoneE164)
+            : `+2547${Math.floor(10000000 + Math.random() * 90000000)}`,
+          status: 'ACTIVE',
+        })
+        .returning();
+      return reply.send({ role: 'SELLER', salesperson: createdSeller });
+    }
+
+    // Allow initial bootstrap Master (fresh DB) or explicitly configured Developer accounts
+    const primaryMaster = await getPrimaryDeveloperMaster(db);
+    if (
+      !primaryMaster ||
+      isDeveloperIdentity(config, { email: finalEmail, clerkUserId: verified.clerkUserId })
+    ) {
       const [created] = await db
         .insert(masters)
         .values({
           clerkUserId: verified.clerkUserId,
-          email: parsed.data.email ?? `${verified.clerkUserId}@clerk.local`,
-          fullName: parsed.data.fullName ?? 'Store Master',
+          email: finalEmail,
+          fullName: resolvedFullName ?? 'Store Master',
           storeName: parsed.data.storeName ?? 'Onion Store',
           phoneE164: parsed.data.phoneE164 ? normalizeKenyaPhoneToE164(parsed.data.phoneE164) : null,
           nationalId: parsed.data.nationalId ?? null,
         })
         .returning();
-      master = created;
-      await seedMasterDefaults(db, master.id);
-    } else if (parsed.data.fullName || parsed.data.storeName || parsed.data.email) {
-      const [updated] = await db
-        .update(masters)
-        .set({
-          email: parsed.data.email ?? master.email,
-          fullName: parsed.data.fullName ?? master.fullName,
-          storeName: parsed.data.storeName ?? master.storeName,
-        })
-        .where(eq(masters.id, master.id))
-        .returning();
-      master = updated;
+      await seedMasterDefaults(db, created.id);
+      return reply.send({ role: 'MERCHANT', master: created });
     }
 
-    return reply.send({ role: 'MERCHANT', master });
+    // Check existing access request for this Clerk user
+    const [existingReq] = await db
+      .select()
+      .from(accessRequests)
+      .where(eq(accessRequests.clerkUserId, verified.clerkUserId))
+      .limit(1);
+
+    const effectiveEmail = resolvedEmail
+      ? resolvedEmail.trim().toLowerCase()
+      : (existingReq?.email ?? finalEmail);
+    const effectiveFullName = resolvedFullName
+      ? resolvedFullName.trim()
+      : (existingReq?.fullName ?? finalFullName);
+
+    if (existingReq?.status === 'REJECTED') {
+      return reply.code(403).send({
+        error: 'ACCESS_REJECTED',
+        status: 'REJECTED',
+        requestId: existingReq.id,
+        email: existingReq.email,
+        fullName: existingReq.fullName,
+        reason: existingReq.rejectionReason,
+        message:
+          existingReq.rejectionReason ||
+          'Your account access request was declined by the developer.',
+      });
+    }
+
+    if (existingReq?.status === 'APPROVED') {
+      const targetMasterId = existingReq.assignedMasterId ?? primaryMaster.id;
+      if (existingReq.assignedRole === 'MERCHANT') {
+        const [createdMaster] = await db
+          .insert(masters)
+          .values({
+            clerkUserId: verified.clerkUserId,
+            email: existingReq.email,
+            fullName: existingReq.fullName,
+            storeName: parsed.data.storeName ?? 'The Gem',
+            phoneE164: parsed.data.phoneE164
+              ? normalizeKenyaPhoneToE164(parsed.data.phoneE164)
+              : existingReq.phoneE164,
+            nationalId: parsed.data.nationalId ?? null,
+          })
+          .returning();
+        await seedMasterDefaults(db, createdMaster.id);
+        return reply.send({ role: 'MERCHANT', master: createdMaster });
+      }
+
+      const [createdSeller] = await db
+        .insert(salespeople)
+        .values({
+          masterId: targetMasterId,
+          clerkUserId: verified.clerkUserId,
+          email: existingReq.email,
+          fullName: existingReq.fullName,
+          phoneE164: parsed.data.phoneE164
+            ? normalizeKenyaPhoneToE164(parsed.data.phoneE164)
+            : (existingReq.phoneE164 ?? `+2547${Math.floor(10000000 + Math.random() * 90000000)}`),
+          status: 'ACTIVE',
+        })
+        .returning();
+      return reply.send({ role: 'SELLER', salesperson: createdSeller });
+    }
+
+    // Unauthorized Gmail / Clerk user -> upsert PENDING access request and notify Developer
+    const normalizedReqPhone = parsed.data.phoneE164
+      ? normalizeKenyaPhoneToE164(parsed.data.phoneE164)
+      : null;
+
+    let reqRow = existingReq;
+    if (!reqRow) {
+      const [inserted] = await db
+        .insert(accessRequests)
+        .values({
+          clerkUserId: verified.clerkUserId,
+          email: effectiveEmail,
+          fullName: effectiveFullName,
+          phoneE164: normalizedReqPhone,
+          status: 'PENDING',
+        })
+        .returning();
+      reqRow = inserted;
+    } else {
+      const [updatedReq] = await db
+        .update(accessRequests)
+        .set({
+          email: effectiveEmail,
+          fullName: effectiveFullName,
+          phoneE164: normalizedReqPhone ?? reqRow.phoneE164,
+          updatedAt: new Date(),
+        })
+        .where(eq(accessRequests.id, reqRow.id))
+        .returning();
+      reqRow = updatedReq;
+    }
+
+    await notifier.notify({
+      type: 'ACCESS_REQUEST_PENDING',
+      masterId: primaryMaster.id,
+      targetUserType: 'MASTER',
+      title: 'New Account Authorization Request',
+      body: `${reqRow.fullName} (${reqRow.email}) signed in and needs developer approval.`,
+      data: {
+        type: 'ACCESS_REQUEST_PENDING',
+        requestId: reqRow.id,
+        email: reqRow.email,
+        fullName: reqRow.fullName,
+      },
+    });
+
+    await writeAuditEvent(db, {
+      masterId: primaryMaster.id,
+      actorType: 'SYSTEM',
+      actorRole: 'UNVERIFIED',
+      entityType: 'access_request',
+      entityId: reqRow.id,
+      action: 'ACCESS_REQUEST_CREATED',
+      outcome: 'SUCCESS',
+      afterState: {
+        email: reqRow.email,
+        fullName: reqRow.fullName,
+        clerkUserId: reqRow.clerkUserId,
+      },
+    });
+
+    return reply.code(403).send({
+      error: 'PENDING_DEVELOPER_AUTHORIZATION',
+      status: 'PENDING',
+      requestId: reqRow.id,
+      email: reqRow.email,
+      fullName: reqRow.fullName,
+      message:
+        'Your account is awaiting developer authorization. The developer has been notified and will approve your access shortly.',
+    });
   });
 
-  // POST /auth/clerk/create-user - Master provisions a new Clerk user with chosen role
+  // POST /auth/clerk/create-user - Removed in favor of Gmail Sign-In + Developer Authorization
   app.post(
     '/auth/clerk/create-user',
     { preHandler: [authenticate, requireMaster] },
+    async (_request, reply) => {
+      return reply.code(410).send({
+        error: 'CREATE_USER_REMOVED',
+        message:
+          'Manual user creation has been removed. New users sign in with Gmail and wait for developer authorization.',
+      });
+    }
+  );
+
+  // GET /auth/access-requests - Developer lists Gmail/Clerk access requests
+  app.get(
+    '/auth/access-requests',
+    { preHandler: [authenticate, requireMaster] },
     async (request, reply) => {
-      if (!config.CLERK_SECRET_KEY) {
-        return reply.code(503).send({
-          error: 'CLERK_SECRET_NOT_CONFIGURED',
-          message: 'Backend Clerk secret key is not configured.',
-        });
+      const auth = request.auth!;
+      const [meMaster] = await db
+        .select()
+        .from(masters)
+        .where(eq(masters.id, auth.masterId))
+        .limit(1);
+      const isDev = await isDeveloperAccount(db, config, {
+        masterId: auth.masterId,
+        email: meMaster?.email,
+        clerkUserId: meMaster?.clerkUserId,
+      });
+      if (!isDev) {
+        return reply.code(403).send({ error: 'DEVELOPER_ONLY' });
       }
 
+      const rows = await db
+        .select()
+        .from(accessRequests)
+        .orderBy(desc(accessRequests.createdAt))
+        .limit(100);
+
+      return reply.send({ isDeveloper: true, accessRequests: rows });
+    }
+  );
+
+  // POST /auth/access-requests/:id/approve - Developer authorizes a pending Gmail user
+  app.post(
+    '/auth/access-requests/:id/approve',
+    { preHandler: [authenticate, requireMaster] },
+    async (request, reply) => {
+      const auth = request.auth!;
+      const [meMaster] = await db
+        .select()
+        .from(masters)
+        .where(eq(masters.id, auth.masterId))
+        .limit(1);
+      const isDev = await isDeveloperAccount(db, config, {
+        masterId: auth.masterId,
+        email: meMaster?.email,
+        clerkUserId: meMaster?.clerkUserId,
+      });
+      if (!isDev) {
+        return reply.code(403).send({ error: 'DEVELOPER_ONLY' });
+      }
+
+      const { id } = request.params as { id: string };
       const parsed = z
         .object({
-          email: z.string().email('Valid email is required'),
-          password: z.string().min(8, 'Password must be at least 8 characters long'),
-          fullName: z.string().min(1, 'Full name is required'),
-          role: z.enum(['MERCHANT', 'SELLER']),
+          role: z.enum(['MERCHANT', 'SELLER']).default('SELLER'),
+          masterId: z.string().uuid().optional(),
+          storeName: z.string().min(1).optional(),
           phoneE164: z.string().optional(),
         })
-        .safeParse(request.body);
-
+        .safeParse(request.body ?? {});
       if (!parsed.success) return sendValidationError(reply, parsed.error);
 
-      const { email, password, fullName, role, phoneE164 } = parsed.data;
-      const clerk = createClerkClient({ secretKey: config.CLERK_SECRET_KEY });
-
-      const nameParts = fullName.trim().split(/\s+/);
-      const firstName = nameParts[0] || 'User';
-      const lastName = nameParts.slice(1).join(' ') || undefined;
-
-      let clerkUser;
-      try {
-        clerkUser = await clerk.users.createUser({
-          emailAddress: [email.trim().toLowerCase()],
-          password: password.trim(),
-          firstName,
-          lastName,
-          publicMetadata: {
-            role,
-            masterId: request.auth!.masterId,
-            createdById: request.auth!.userId,
-            createdAt: new Date().toISOString(),
-          },
-        });
-      } catch (err: any) {
-        const clerkErrors = err?.errors;
-        const msg =
-          Array.isArray(clerkErrors) && clerkErrors.length > 0
-            ? clerkErrors.map((e: any) => e.longMessage || e.message).join('; ')
-            : err instanceof Error
-              ? err.message
-              : 'Failed to create user in Clerk';
-        return reply.code(400).send({
-          error: 'CLERK_CREATE_USER_FAILED',
-          message: msg,
-        });
-      }
-
-      const normalizedPhone = phoneE164
-        ? normalizeKenyaPhoneToE164(phoneE164)
-        : null;
-
-      if (role === 'MERCHANT') {
-        const [existingMaster] = await db
+      const targetMasterId = parsed.data.masterId ?? auth.masterId;
+      const result = await db.transaction(async (tx) => {
+        const [reqRow] = await tx
           .select()
-          .from(masters)
-          .where(eq(masters.clerkUserId, clerkUser.id))
+          .from(accessRequests)
+          .where(eq(accessRequests.id, id))
           .limit(1);
-
-        if (!existingMaster) {
-          const [newMaster] = await db
-            .insert(masters)
-            .values({
-              clerkUserId: clerkUser.id,
-              email: email.trim().toLowerCase(),
-              fullName: fullName.trim(),
-              storeName: 'Onion Store',
-              phoneE164: normalizedPhone,
-            })
-            .returning();
-          await seedMasterDefaults(db, newMaster.id);
+        if (!reqRow) {
+          throw Object.assign(new Error('Access request not found'), { statusCode: 404 });
         }
-      } else {
-        // role === 'SELLER'
-        const sellerPhone =
-          normalizedPhone || `+2547${Math.floor(10000000 + Math.random() * 90000000)}`;
 
-        const [existingSeller] = await db
-          .select()
-          .from(salespeople)
-          .where(eq(salespeople.clerkUserId, clerkUser.id))
-          .limit(1);
+        const chosenRole = parsed.data.role;
+        const normalizedPhone = parsed.data.phoneE164
+          ? normalizeKenyaPhoneToE164(parsed.data.phoneE164)
+          : reqRow.phoneE164;
 
-        if (!existingSeller) {
-          await db
-            .insert(salespeople)
-            .values({
-              masterId: request.auth!.masterId,
-              clerkUserId: clerkUser.id,
-              email: email.trim().toLowerCase(),
-              phoneE164: sellerPhone,
-              fullName: fullName.trim(),
+        if (chosenRole === 'MERCHANT') {
+          const [existingMaster] = await tx
+            .select()
+            .from(masters)
+            .where(eq(masters.clerkUserId, reqRow.clerkUserId))
+            .limit(1);
+          if (!existingMaster) {
+            const [createdMaster] = await tx
+              .insert(masters)
+              .values({
+                clerkUserId: reqRow.clerkUserId,
+                email: reqRow.email,
+                fullName: reqRow.fullName,
+                storeName: parsed.data.storeName ?? 'The Gem',
+                phoneE164: normalizedPhone ?? null,
+              })
+              .returning();
+            await seedMasterDefaults(tx as unknown as AppRouteDeps['db'], createdMaster.id);
+          }
+        } else {
+          const [existingSeller] = await tx
+            .select()
+            .from(salespeople)
+            .where(eq(salespeople.clerkUserId, reqRow.clerkUserId))
+            .limit(1);
+          if (!existingSeller) {
+            await tx.insert(salespeople).values({
+              masterId: targetMasterId,
+              clerkUserId: reqRow.clerkUserId,
+              email: reqRow.email,
+              fullName: reqRow.fullName,
+              phoneE164:
+                normalizedPhone ?? `+2547${Math.floor(10000000 + Math.random() * 90000000)}`,
               status: 'ACTIVE',
             });
+          }
+        }
+
+        const [updatedReq] = await tx
+          .update(accessRequests)
+          .set({
+            status: 'APPROVED',
+            assignedRole: chosenRole,
+            assignedMasterId: targetMasterId,
+            decidedBy: auth.userId,
+            decidedAt: new Date(),
+            rejectionReason: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(accessRequests.id, reqRow.id))
+          .returning();
+
+        await writeAuditEvent(tx, {
+          masterId: auth.masterId,
+          actorType: 'MASTER',
+          actorId: auth.userId,
+          actorRole: auth.role,
+          entityType: 'access_request',
+          entityId: reqRow.id,
+          action: 'ACCESS_REQUEST_APPROVED',
+          outcome: 'SUCCESS',
+          afterState: {
+            email: reqRow.email,
+            role: chosenRole,
+            targetMasterId,
+          },
+        });
+
+        return updatedReq;
+      });
+
+      if (config.CLERK_SECRET_KEY) {
+        try {
+          const clerk = createClerkClient({ secretKey: config.CLERK_SECRET_KEY });
+          await clerk.users.updateUserMetadata(result.clerkUserId, {
+            publicMetadata: {
+              role: parsed.data.role,
+              masterId: targetMasterId,
+              approvedByDeveloper: true,
+              approvedAt: new Date().toISOString(),
+            },
+          });
+        } catch {
+          // Non-fatal if Clerk API unreachable or running in test harness
         }
       }
 
+      return reply.send({ ok: true, accessRequest: result, role: parsed.data.role });
+    }
+  );
+
+  // POST /auth/access-requests/:id/reject - Developer denies a pending Gmail user
+  app.post(
+    '/auth/access-requests/:id/reject',
+    { preHandler: [authenticate, requireMaster] },
+    async (request, reply) => {
+      const auth = request.auth!;
+      const [meMaster] = await db
+        .select()
+        .from(masters)
+        .where(eq(masters.id, auth.masterId))
+        .limit(1);
+      const isDev = await isDeveloperAccount(db, config, {
+        masterId: auth.masterId,
+        email: meMaster?.email,
+        clerkUserId: meMaster?.clerkUserId,
+      });
+      if (!isDev) {
+        return reply.code(403).send({ error: 'DEVELOPER_ONLY' });
+      }
+
+      const { id } = request.params as { id: string };
+      const parsed = z.object({ reason: z.string().optional() }).safeParse(request.body ?? {});
+      if (!parsed.success) return sendValidationError(reply, parsed.error);
+
+      const [existing] = await db
+        .select()
+        .from(accessRequests)
+        .where(eq(accessRequests.id, id))
+        .limit(1);
+      if (!existing) {
+        return reply.code(404).send({ error: 'ACCESS_REQUEST_NOT_FOUND' });
+      }
+
+      const [updatedReq] = await db
+        .update(accessRequests)
+        .set({
+          status: 'REJECTED',
+          rejectionReason: parsed.data.reason ?? null,
+          decidedBy: auth.userId,
+          decidedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(accessRequests.id, existing.id))
+        .returning();
+
       await writeAuditEvent(db, {
-        masterId: request.auth!.masterId,
+        masterId: auth.masterId,
         actorType: 'MASTER',
-        actorId: request.auth!.userId,
-        action: 'CLERK_USER_PROVISIONED',
-        entityType: 'CLERK_USER',
-        entityId: clerkUser.id,
-        afterState: {
-          email: email.trim().toLowerCase(),
-          fullName: fullName.trim(),
-          role,
-          clerkUserId: clerkUser.id,
-        },
+        actorId: auth.userId,
+        actorRole: auth.role,
+        entityType: 'access_request',
+        entityId: existing.id,
+        action: 'ACCESS_REQUEST_REJECTED',
         outcome: 'SUCCESS',
+        afterState: { email: existing.email, reason: parsed.data.reason ?? null },
       });
 
-      return reply.send({
-        success: true,
-        message: `Account created successfully in Clerk for ${fullName} (${role === 'MERCHANT' ? 'Master Admin' : 'Sales Agent'}).`,
-        user: {
-          id: clerkUser.id,
-          email: email.trim().toLowerCase(),
-          fullName: fullName.trim(),
-          role,
-        },
-      });
+      return reply.send({ ok: true, accessRequest: updatedReq });
     }
   );
 

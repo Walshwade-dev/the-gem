@@ -7,7 +7,7 @@ export type UserRole = 'MERCHANT' | 'SELLER';
 
 export type ProduceGrade = 'GRADE_1' | 'GRADE_2';
 
-export type PaymentMethod = 'CASH' | 'MPESA' | 'CREDIT';
+export type PaymentMethod = 'CASH' | 'MPESA' | 'CREDIT' | 'SPLIT';
 
 export type BatchStatus = 'ACTIVE' | 'CLOSED' | 'LOCKED';
 
@@ -20,6 +20,26 @@ export type ExpenseCategory =
   | 'CASUAL_LABOR' 
   | 'TRANSPORT' 
   | 'OTHER';
+
+export interface AccessRequestItem {
+  id: string;
+  clerkUserId: string;
+  email: string;
+  fullName: string;
+  phoneE164?: string | null;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  assignedRole?: 'MERCHANT' | 'SELLER' | null;
+  createdAt: string;
+}
+
+export interface AccessAuthorizationState {
+  status: 'PENDING' | 'REJECTED';
+  requestId?: string;
+  email?: string;
+  fullName?: string;
+  message: string;
+  reason?: string;
+}
 
 export type CreditStatus = 'OUTSTANDING' | 'PARTIAL' | 'SETTLED';
 
@@ -215,6 +235,8 @@ export interface SaleTransaction {
   negotiatedUnitPrice: number; // Agreed price per sack for this sale
   totalAmount: number;         // quantity * negotiatedUnitPrice
   paymentMethod: PaymentMethod;
+  cashAmount?: number;         // Populated for SPLIT (and CASH) payments
+  mpesaAmount?: number;        // Populated for SPLIT (and MPESA) payments
   mpesaReceiptCode?: string;
   buyerName?: string;          // Encrypted / pseudonymized under Kenya DPA
   buyerPhone?: string;         // Encrypted under Kenya DPA

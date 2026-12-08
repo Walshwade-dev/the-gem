@@ -6,7 +6,7 @@
 import './global.css';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { ClerkProvider, useAuth, useClerk } from '@clerk/expo';
+import { ClerkProvider, useAuth, useClerk, useUser } from '@clerk/expo';
 import { clerkTokenCache } from './src/services/authStorage';
 import { registerClerkTokenGetter } from './src/services/api';
 import { 
@@ -926,6 +926,7 @@ function MainScreen() {
                     item.paymentMethod === 'CASH' && styles.methodCash,
                     item.paymentMethod === 'MPESA' && styles.methodMpesa,
                     item.paymentMethod === 'CREDIT' && styles.methodCredit,
+                    item.paymentMethod === 'SPLIT' && styles.methodSplit,
                   ]}
                 >
                   <Text style={styles.methodBadgeText}>
@@ -933,6 +934,8 @@ function MainScreen() {
                       ? 'CREDIT'
                       : item.paymentMethod === 'MPESA'
                       ? 'MPESA'
+                      : item.paymentMethod === 'SPLIT'
+                      ? 'SPLIT'
                       : 'CASH'}
                   </Text>
                 </View>
@@ -1004,6 +1007,12 @@ function MainScreen() {
                     {item.paymentMethod === 'MPESA' && item.mpesaReceiptCode && (
                       <Text style={[styles.transDetails, { color: isDarkMode ? '#6EE7B7' : '#047857', fontWeight: '700' }]} numberOfLines={1}>
                         M-Pesa Ref: {item.mpesaReceiptCode}
+                      </Text>
+                    )}
+                    {item.paymentMethod === 'SPLIT' && (
+                      <Text style={[styles.transDetails, { color: isDarkMode ? '#A5B4FC' : '#4338CA', fontWeight: '700' }]} numberOfLines={1}>
+                        Cash Ksh {(item.cashAmount ?? 0).toLocaleString()} + M-Pesa Ksh {(item.mpesaAmount ?? 0).toLocaleString()}
+                        {item.mpesaReceiptCode ? ` (${item.mpesaReceiptCode})` : ''}
                       </Text>
                     )}
                     {item.paymentMethod === 'CREDIT' && item.creditApprovalStatus && (
@@ -1806,6 +1815,7 @@ function MainScreen() {
 
 function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
   const { isLoaded, isSignedIn, getToken } = useAuth();
+  const { user, isLoaded: isUserLoaded } = useUser();
   const clerk = useClerk();
   const syncMasterWithClerk = useAppStore((s) => s.syncMasterWithClerk);
   const restoreSellerSession = useAppStore((s) => s.restoreSellerSession);
@@ -1840,8 +1850,11 @@ function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!isLoaded) return;
+    if (isSignedIn && !isUserLoaded) return;
     if (isSignedIn) {
-      void syncMasterWithClerk().then((res) => {
+      const email = user?.primaryEmailAddress?.emailAddress ?? undefined;
+      const fullName = user?.fullName ?? undefined;
+      void syncMasterWithClerk({ email, fullName }).then((res) => {
         if (!res.success) {
           console.error('[ClerkAuthBridge] syncMasterWithClerk failed:', res.message);
         }
@@ -1849,7 +1862,15 @@ function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
     } else {
       void restoreSellerSession();
     }
-  }, [isLoaded, isSignedIn, syncMasterWithClerk, restoreSellerSession]);
+  }, [
+    isLoaded,
+    isSignedIn,
+    isUserLoaded,
+    user?.primaryEmailAddress?.emailAddress,
+    user?.fullName,
+    syncMasterWithClerk,
+    restoreSellerSession,
+  ]);
 
   return <>{children}</>;
 }
@@ -2301,6 +2322,9 @@ const styles = StyleSheet.create({
   },
   methodCredit: {
     backgroundColor: '#FEF3C7',
+  },
+  methodSplit: {
+    backgroundColor: '#E0E7FF',
   },
   methodBadgeText: {
     fontSize: 9,

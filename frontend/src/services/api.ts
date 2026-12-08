@@ -88,6 +88,7 @@ export async function apiFetch<T = unknown>(
     idempotencyKey?: string;
     tokenOverride?: string;
     skipAuth?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const baseUrl = getApiBaseUrl();
@@ -119,7 +120,12 @@ export async function apiFetch<T = unknown>(
 
   const doRequest = async (reqHeaders: Record<string, string>) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     let res: Response;
     try {
       res = await fetch(`${baseUrl}${path}`, {
@@ -129,8 +135,12 @@ export async function apiFetch<T = unknown>(
         signal: controller.signal,
       });
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error(`Cannot reach backend at ${baseUrl} (timed out). Check Wi-Fi or firewall.`);
+      if (
+        timedOut ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' || /request has been canceled|aborted/i.test(err.message)))
+      ) {
+        throw new Error(`Server at ${baseUrl} is waking up or unreachable (timed out). Please try again.`);
       }
       throw err;
     } finally {

@@ -3,14 +3,17 @@ import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
 import { FastifyInstance } from 'fastify';
 import { eq, sql } from 'drizzle-orm';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../app.js';
+import { getOrderedMigrationSqls } from '../db/migrate.js';
 import { AppConfig } from '../config.js';
 import { AppDb } from '../db/pool.js';
 import * as schema from '../db/schema.js';
 import {
+  accessRequests,
+  mpesaStkRequests,
+  payments,
   priceApprovals,
   smsOutbox,
 } from '../db/schema.js';
@@ -68,9 +71,12 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
     pglite = new PGlite();
     await pglite.waitReady;
 
-    const sqlPath = path.join(__dirname, '..', 'db', 'migrations', '0001_init.sql');
-    const sqlText = await fs.readFile(sqlPath, 'utf8');
-    await pglite.exec(sqlText);
+    const migrations = await getOrderedMigrationSqls(
+      path.join(__dirname, '..', 'db', 'migrations')
+    );
+    for (const m of migrations) {
+      await pglite.exec(m.sql);
+    }
     await pglite.exec(`
       DO $$ BEGIN
         IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
@@ -95,6 +101,10 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
       SELLER_JWT_SECRET: 'test-seller-jwt-secret-must-be-at-least-32-chars',
       SMS_PROVIDER: 'console',
       AFRICASTALKING_SENDER_ID: 'THEGEM',
+      MPESA_STK_MODE: 'daraja_sandbox',
+      DARAJA_SHORTCODE: '174379',
+      DARAJA_TRANSACTION_TYPE: 'CustomerPayBillOnline',
+      DARAJA_ACCOUNT_REF: 'THEGEM',
     };
 
     smsProvider = new ConsoleSmsProvider();
@@ -506,7 +516,32 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
       .where(eq(smsOutbox.toPhoneE164, '+254722111222'));
     expect(queuedSms.length).toBeGreaterThanOrEqual(1);
 
-    // Exceeds cap (40,000 + 80,000 = 120,000 > 100,000) -> PENDING_CREDIT_APPROVAL
+    // Same buyer with existing unpaid credit -> 409 EXISTING_UNPAID_CREDIT
+    const dupUnpaid = await app.inject({
+      method: 'POST',
+      url: '/sales',
+      headers: { authorization: `Bearer ${sellerAccessToken}` },
+      payload: {
+        batchId,
+        assignmentId,
+        grade: 'GRADE_2',
+        pricingMode: 'PER_NET',
+        quantityNominalGrams: 20000,
+        weighedGrams: 20000,
+        unitPricePerNetCents: 150000,
+        paymentMode: 'CREDIT',
+        guarantorAccepted: true,
+        buyer: {
+          fullName: 'Mama Mboga',
+          phoneE164: '+254722111222',
+          nationalId: '28123456',
+        },
+      },
+    });
+    expect(dupUnpaid.statusCode).toBe(409);
+    expect(dupUnpaid.json().error).toBe('EXISTING_UNPAID_CREDIT');
+
+    // Exceeds cap (40,000 + 80,000 = 120,000 > 100,000) with distinct buyer -> PENDING_APPROVAL
     const cr2 = await app.inject({
       method: 'POST',
       url: '/sales',
@@ -522,9 +557,9 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
         paymentMode: 'CREDIT',
         guarantorAccepted: true,
         buyer: {
-          fullName: 'Mama Mboga',
-          phoneE164: '+254722111222',
-          nationalId: '28123456',
+          fullName: 'Baba Mboga',
+          phoneE164: '+254722111333',
+          nationalId: '28123457',
         },
       },
     });
@@ -1037,5 +1072,346 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
     expect(persistedProducts.length).toBe(2);
     expect(persistedProducts.some((p) => p.grade === 'GRADE_1' && p.priceCents === 320000)).toBe(true);
     expect(persistedProducts.some((p) => p.grade === 'GRADE_2' && p.priceCents === 240000)).toBe(true);
+  });
+
+  it('20. Split payment (Cash + M-Pesa) splits ledger legs, updates reconciliation, and queues warm customer SMS', async () => {
+    const batchRes = await app.inject({
+      method: 'POST',
+      url: '/batches',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        batchNumber: 'WB-SPLIT-20',
+        truckPlate: 'KDS 200X',
+        originRegionName: 'Karatina, Kenya',
+        packagingGrams: 20000,
+        netsLoaded: 20,
+        initialGrade1NominalGrams: 400000,
+        initialGrade2NominalGrams: 0,
+        nccCountedNets: 20,
+        priceG1Cents: 150000,
+        minPriceG1Cents: 130000,
+        priceG2Cents: 120000,
+        minPriceG2Cents: 100000,
+      },
+    });
+    expect(batchRes.statusCode).toBe(201);
+    const splitBatchId = batchRes.json().batch.id as string;
+
+    // Mismatched split amounts -> 400 SPLIT_AMOUNT_MISMATCH
+    const mismatchRes = await app.inject({
+      method: 'POST',
+      url: '/sales',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        batchId: splitBatchId,
+        grade: 'GRADE_1',
+        pricingMode: 'PER_NET',
+        quantityNominalGrams: 40000, // 2 nets * 1500 = 300,000 cents
+        weighedGrams: 40000,
+        unitPricePerNetCents: 150000,
+        paymentMode: 'SPLIT',
+        cashAmountCents: 100000,
+        mpesaAmountCents: 150000,
+        mpesaReceipt: 'SPL99BAD01',
+      },
+    });
+    expect(mismatchRes.statusCode).toBe(400);
+
+    // Valid split payment: Cash 1200 KSh + M-Pesa 1800 KSh = 3000 KSh
+    const splitRes = await app.inject({
+      method: 'POST',
+      url: '/sales',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        batchId: splitBatchId,
+        grade: 'GRADE_1',
+        pricingMode: 'PER_NET',
+        quantityNominalGrams: 40000,
+        weighedGrams: 40000,
+        unitPricePerNetCents: 150000,
+        paymentMode: 'SPLIT',
+        cashAmountCents: 120000,
+        mpesaAmountCents: 180000,
+        mpesaReceipt: 'SPL12AB34C',
+        payerPhoneE164: '+254799887766',
+        buyerName: 'Wambui Traders',
+      },
+    });
+    expect(splitRes.statusCode).toBe(201);
+    const saleId = splitRes.json().sale.id as string;
+    expect(splitRes.json().sale.status).toBe('CONFIRMED');
+    expect(splitRes.json().sale.paymentMode).toBe('SPLIT');
+
+    const legs = await db
+      .select()
+      .from(payments)
+      .where(eq(payments.saleId, saleId));
+    expect(legs.length).toBe(2);
+    expect(legs.find((l) => l.method === 'CASH')?.amountCents).toBe(120000);
+    const mpesaLeg = legs.find((l) => l.method === 'MPESA');
+    expect(mpesaLeg?.amountCents).toBe(180000);
+    expect(mpesaLeg?.mpesaReceipt).toBe('SPL12AB34C');
+
+    // Warm, personal customer receipt SMS queued
+    const smsRows = await db
+      .select()
+      .from(smsOutbox)
+      .where(eq(smsOutbox.toPhoneE164, '+254799887766'));
+    expect(smsRows.length).toBe(1);
+    expect(smsRows[0].bodyText).toContain('We appreciate you purchasing from The Gem');
+    expect(smsRows[0].bodyText).toContain('welcome back');
+    expect(smsRows[0].bodyText).toContain('Cash: KSh 1200');
+    expect(smsRows[0].bodyText).toContain('M-Pesa: KSh 1800');
+
+    // Reconciliation preview separates Cash and M-Pesa split portions accurately
+    const previewRes = await app.inject({
+      method: 'GET',
+      url: `/reconciliations/preview?batchId=${splitBatchId}`,
+      headers: { authorization: `Bearer ${masterToken}` },
+    });
+    expect(previewRes.statusCode).toBe(200);
+    expect(previewRes.json().preview.cashSalesCents).toBe(120000);
+    expect(previewRes.json().preview.mpesaSalesCents).toBe(180000);
+
+    // Sync includes both payment legs for the split sale
+    const syncRes = await app.inject({
+      method: 'GET',
+      url: '/sync',
+      headers: { authorization: `Bearer ${masterToken}` },
+    });
+    expect(syncRes.statusCode).toBe(200);
+    const syncedPayments = (syncRes.json().payments as Array<{ saleId?: string }>).filter(
+      (p) => p.saleId === saleId
+    );
+    expect(syncedPayments.length).toBe(2);
+  });
+
+  it('21. Developer authorization gate blocks unauthorized Gmail users, notifies developer, supports approve/reject, and removes create-user', async () => {
+    const newGmailToken = makeMasterToken('clerk_new_gmail_user');
+    const rejectedGmailToken = makeMasterToken('clerk_rejected_gmail_user');
+
+    // Deprecated create-user endpoint returns 410 Gone
+    const deprecatedRes = await app.inject({
+      method: 'POST',
+      url: '/auth/clerk/create-user',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        email: 'legacy@example.com',
+        password: 'Password123',
+        fullName: 'Legacy User',
+        role: 'SELLER',
+      },
+    });
+    expect(deprecatedRes.statusCode).toBe(410);
+
+    // Unauthorized Gmail user cannot auto-provision -> 403 PENDING_DEVELOPER_AUTHORIZATION
+    const pendingSync = await app.inject({
+      method: 'POST',
+      url: '/auth/master/sync',
+      headers: { authorization: `Bearer ${newGmailToken}` },
+      payload: {
+        email: 'newbuyer@gmail.com',
+        fullName: 'Grace Kahihu',
+      },
+    });
+    expect(pendingSync.statusCode).toBe(403);
+    expect(pendingSync.json().error).toBe('PENDING_DEVELOPER_AUTHORIZATION');
+    const reqId = pendingSync.json().requestId as string;
+    expect(reqId).toBeTruthy();
+
+    // Primary master (Developer) sees isDeveloper=true and pendingAccessRequests in /sync
+    const devSync = await app.inject({
+      method: 'GET',
+      url: '/sync',
+      headers: { authorization: `Bearer ${masterToken}` },
+    });
+    expect(devSync.statusCode).toBe(200);
+    expect(devSync.json().isDeveloper).toBe(true);
+    const pendingList = devSync.json().pendingAccessRequests as Array<{ id: string; email: string }>;
+    expect(pendingList.some((r) => r.id === reqId && r.email === 'newbuyer@gmail.com')).toBe(true);
+
+    // Developer authorizes user as SELLER
+    const approveRes = await app.inject({
+      method: 'POST',
+      url: `/auth/access-requests/${reqId}/approve`,
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: { role: 'SELLER' },
+    });
+    expect(approveRes.statusCode).toBe(200);
+    expect(approveRes.json().role).toBe('SELLER');
+
+    // Authorized user now syncs cleanly as SELLER
+    const authorizedSync = await app.inject({
+      method: 'POST',
+      url: '/auth/master/sync',
+      headers: { authorization: `Bearer ${newGmailToken}` },
+      payload: {},
+    });
+    expect(authorizedSync.statusCode).toBe(200);
+    expect(authorizedSync.json().role).toBe('SELLER');
+
+    // Second unauthorized user -> Developer rejects -> 403 ACCESS_REJECTED
+    const rejPending = await app.inject({
+      method: 'POST',
+      url: '/auth/master/sync',
+      headers: { authorization: `Bearer ${rejectedGmailToken}` },
+      payload: { email: 'blocked@gmail.com', fullName: 'Blocked Person' },
+    });
+    expect(rejPending.statusCode).toBe(403);
+    const rejReqId = rejPending.json().requestId as string;
+
+    const rejectRes = await app.inject({
+      method: 'POST',
+      url: `/auth/access-requests/${rejReqId}/reject`,
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: { reason: 'Not an authorized store staff member.' },
+    });
+    expect(rejectRes.statusCode).toBe(200);
+
+    const retryRejected = await app.inject({
+      method: 'POST',
+      url: '/auth/master/sync',
+      headers: { authorization: `Bearer ${rejectedGmailToken}` },
+      payload: {},
+    });
+    expect(retryRejected.statusCode).toBe(403);
+    expect(retryRejected.json().error).toBe('ACCESS_REJECTED');
+
+    const [storedReq] = await db
+      .select()
+      .from(accessRequests)
+      .where(eq(accessRequests.id, rejReqId));
+    expect(storedReq?.status).toBe('REJECTED');
+  });
+
+  it('22. Safaricom Daraja Sandbox STK Push initiates ws_CO_ request, handles /mpesa/daraja-callback, and supports COMPLETE/FAILED simulation', async () => {
+    const cfgRes = await app.inject({
+      method: 'GET',
+      url: '/mpesa/config',
+      headers: { authorization: `Bearer ${masterToken}` },
+    });
+    expect(cfgRes.statusCode).toBe(200);
+    expect(cfgRes.json().mode).toBe('daraja_sandbox');
+    expect(cfgRes.json().provider).toBe('DARAJA_SANDBOX_SIM');
+    expect(cfgRes.json().isSandbox).toBe(true);
+    expect(cfgRes.json().isSimulation).toBe(true);
+    expect(cfgRes.json().shortcode).toBe('174379');
+    expect(cfgRes.json().canSimulateCallback).toBe(true);
+
+    // 1. Daraja Sandbox simulated COMPLETE path
+    const pushRes = await app.inject({
+      method: 'POST',
+      url: '/mpesa/stk-push',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        phoneNumber: '0712345678',
+        amountKsh: 2500,
+        batchId,
+      },
+    });
+    expect(pushRes.statusCode).toBe(201);
+    expect(pushRes.json().status).toBe('PENDING');
+    expect(pushRes.json().provider).toBe('DARAJA_SANDBOX_SIM');
+    expect(String(pushRes.json().checkoutRequestId)).toMatch(/^ws_CO_/);
+    expect(pushRes.json().canSimulateCallback).toBe(true);
+    const reqId = pushRes.json().requestId as string;
+
+    const simOkRes = await app.inject({
+      method: 'POST',
+      url: `/mpesa/stk-simulate/${reqId}`,
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: { outcome: 'COMPLETE' },
+    });
+    expect(simOkRes.statusCode).toBe(200);
+    expect(simOkRes.json().status).toBe('COMPLETE');
+    const receipt = simOkRes.json().mpesaReceipt as string;
+    expect(receipt).toMatch(/^[A-Z0-9]{10}$/);
+
+    const statusOkRes = await app.inject({
+      method: 'GET',
+      url: `/mpesa/stk-status/${reqId}`,
+      headers: { authorization: `Bearer ${masterToken}` },
+    });
+    expect(statusOkRes.statusCode).toBe(200);
+    expect(statusOkRes.json().status).toBe('COMPLETE');
+    expect(statusOkRes.json().mpesaReceipt).toBe(receipt);
+
+    // 2. Real Safaricom Daraja callback webhook path (/mpesa/daraja-callback)
+    const cbPushRes = await app.inject({
+      method: 'POST',
+      url: '/mpesa/stk-push',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        phoneNumber: '0722334455',
+        amountKsh: 1800,
+        batchId,
+      },
+    });
+    expect(cbPushRes.statusCode).toBe(201);
+    const cbReqId = cbPushRes.json().requestId as string;
+    const checkoutRequestId = cbPushRes.json().checkoutRequestId as string;
+
+    const cbRes = await app.inject({
+      method: 'POST',
+      url: '/mpesa/daraja-callback',
+      payload: {
+        Body: {
+          stkCallback: {
+            MerchantRequestID: cbPushRes.json().merchantRequestId,
+            CheckoutRequestID: checkoutRequestId,
+            ResultCode: 0,
+            ResultDesc: 'The service request is processed successfully.',
+            CallbackMetadata: {
+              Item: [
+                { Name: 'Amount', Value: 1800 },
+                { Name: 'MpesaReceiptNumber', Value: 'DAR12AB34C' },
+                { Name: 'TransactionDate', Value: 20261208111500 },
+                { Name: 'PhoneNumber', Value: 254722334455 },
+              ],
+            },
+          },
+        },
+      },
+    });
+    expect(cbRes.statusCode).toBe(200);
+    expect(cbRes.json().ResultCode).toBe(0);
+
+    const cbStatusRes = await app.inject({
+      method: 'GET',
+      url: `/mpesa/stk-status/${cbReqId}`,
+      headers: { authorization: `Bearer ${masterToken}` },
+    });
+    expect(cbStatusRes.statusCode).toBe(200);
+    expect(cbStatusRes.json().status).toBe('COMPLETE');
+    expect(cbStatusRes.json().mpesaReceipt).toBe('DAR12AB34C');
+
+    // 3. Cancelled / failed simulation path
+    const pushFailRes = await app.inject({
+      method: 'POST',
+      url: '/mpesa/stk-push',
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: {
+        phoneNumber: '0712345678',
+        amountKsh: 1000,
+      },
+    });
+    expect(pushFailRes.statusCode).toBe(201);
+    const failId = pushFailRes.json().requestId as string;
+
+    const simFailRes = await app.inject({
+      method: 'POST',
+      url: `/mpesa/stk-simulate/${failId}`,
+      headers: { authorization: `Bearer ${masterToken}` },
+      payload: { outcome: 'FAILED' },
+    });
+    expect(simFailRes.statusCode).toBe(200);
+    expect(simFailRes.json().status).toBe('FAILED');
+    expect(simFailRes.json().failedCode).toBe('1032');
+
+    const [dbRow] = await db
+      .select()
+      .from(mpesaStkRequests)
+      .where(eq(mpesaStkRequests.id, failId));
+    expect(dbRow?.status).toBe('FAILED');
   });
 });

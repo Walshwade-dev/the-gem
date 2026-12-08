@@ -36,6 +36,7 @@ import {
   isWatchmanExpense,
   normalizeTruckPlate,
 } from '../../utils/truckNcc';
+import { getSaleCashAmount, getSaleMpesaAmount } from '../../utils/paymentBreakdown';
 
 interface MasterBatchLedgerReceiptProps {
   isDarkMode?: boolean;
@@ -295,13 +296,9 @@ export const MasterBatchLedgerReceipt: React.FC<MasterBatchLedgerReceiptProps> =
 
   const totalSoldNets = g1SoldNets + g2SoldNets;
 
-  const cashSalesTotal = batchSales
-    .filter((s) => s.paymentMethod === 'CASH')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  const cashSalesTotal = batchSales.reduce((sum, s) => sum + getSaleCashAmount(s), 0);
 
-  const mpesaSalesTotal = batchSales
-    .filter((s) => s.paymentMethod === 'MPESA')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  const mpesaSalesTotal = batchSales.reduce((sum, s) => sum + getSaleMpesaAmount(s), 0);
 
   const creditSalesTotal = batchSales
     .filter((s) => s.paymentMethod === 'CREDIT')
@@ -1320,12 +1317,8 @@ export const BatchDispatchReportCard: React.FC<{
   const batchSales = sales.filter((s) => targetBatchIds.has(s.batchId));
   const totalSoldNets = batchSales.reduce((sum, s) => sum + s.quantityNets, 0);
   const totalRemainingNets = Math.max(0, totalNets - totalSoldNets);
-  const cashSalesTotal = batchSales
-    .filter((s) => s.paymentMethod === 'CASH')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
-  const mpesaSalesTotal = batchSales
-    .filter((s) => s.paymentMethod === 'MPESA')
-    .reduce((sum, s) => sum + s.totalAmount, 0);
+  const cashSalesTotal = batchSales.reduce((sum, s) => sum + getSaleCashAmount(s), 0);
+  const mpesaSalesTotal = batchSales.reduce((sum, s) => sum + getSaleMpesaAmount(s), 0);
   const repaidCreditTotal = creditRepayments
     .filter((r) => targetBatchIds.has(r.batchId))
     .reduce((sum, r) => sum + r.amountPaid, 0);

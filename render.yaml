@@ -22,3 +22,23 @@ services:
         generateValue: true
       - key: SMS_PROVIDER
         value: console
+      - key: MPESA_STK_MODE
+        value: daraja_sandbox
+      - key: DARAJA_SHORTCODE
+        value: "174379"
+      - key: DARAJA_TRANSACTION_TYPE
+        value: CustomerPayBillOnline
+      - key: DARAJA_ACCOUNT_REF
+        value: THEGEM
+      - key: DARAJA_CONSUMER_KEY
+        sync: false
+      - key: DARAJA_CONSUMER_SECRET
+        sync: false
+      - key: DARAJA_PASSKEY
+        sync: false
+      - key: DARAJA_PARTY_B
+        sync: false
+      - key: DARAJA_CALLBACK_URL
+        sync: false
+      - key: DARAJA_CALLBACK_TOKEN
+        sync: false
