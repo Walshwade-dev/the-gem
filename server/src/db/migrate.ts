@@ -7,13 +7,23 @@ import { resolvePgSsl } from './pool.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function getOrderedMigrationSqls(
-  migrationsDir = path.join(__dirname, 'migrations')
+  migrationsDir?: string
 ): Promise<Array<{ name: string; sql: string }>> {
-  const entries = await fs.readdir(migrationsDir);
+  let resolvedDir = migrationsDir;
+  if (!resolvedDir) {
+    const localMigrations = path.join(__dirname, 'migrations');
+    try {
+      await fs.access(localMigrations);
+      resolvedDir = localMigrations;
+    } catch {
+      resolvedDir = path.resolve(__dirname, '../../src/db/migrations');
+    }
+  }
+  const entries = await fs.readdir(resolvedDir);
   const sqlFiles = entries.filter((f) => f.endsWith('.sql')).sort((a, b) => a.localeCompare(b));
   const out: Array<{ name: string; sql: string }> = [];
   for (const name of sqlFiles) {
-    const sqlText = await fs.readFile(path.join(migrationsDir, name), 'utf8');
+    const sqlText = await fs.readFile(path.join(resolvedDir, name), 'utf8');
     out.push({ name, sql: sqlText });
   }
   return out;
@@ -61,9 +71,10 @@ if (
     console.error('Missing MIGRATOR_DATABASE_URL or DATABASE_URL');
     process.exit(1);
   }
+  const startedAt = Date.now();
   runMigrations(url, 'app_user')
     .then(() => {
-      console.log('Migrations applied successfully.');
+      console.log(`Migrations applied successfully (in ${Date.now() - startedAt}ms).`);
       process.exit(0);
     })
     .catch((err) => {

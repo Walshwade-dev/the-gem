@@ -3,12 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "dev:local": "tsx src/dev-local.ts",
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('node:fs'); fs.cpSync('src/db/migrations','dist/db/migrations',{recursive:true});\"",
     "start": "node dist/index.js",
-    "db:migrate": "tsx src/db/migrate.ts",
+    "db:migrate": "sh -c 'if [ -f dist/db/migrate.js ]; then node dist/db/migrate.js; else tsx src/db/migrate.ts; fi'",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

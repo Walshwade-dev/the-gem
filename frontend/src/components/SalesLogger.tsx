@@ -235,7 +235,11 @@ export const SalesLogger: React.FC = React.memo(() => {
 
         if (cancelled) return;
         if (res.status === 'COMPLETE') {
-          const code = (res.mpesaReceipt || res.invoiceId || '').toUpperCase().slice(0, 10);
+          const rawReceipt = (res.mpesaReceipt || '').trim();
+          const code =
+            rawReceipt && !/^ws_CO_/i.test(rawReceipt)
+              ? rawReceipt.toUpperCase().slice(0, 10)
+              : '';
           if (code) setMpesaCode(code);
           setAutoDetectedNotice(`STK Paid${code ? ` • ${code}` : ''}`);
           setStkState({
@@ -369,6 +373,7 @@ export const SalesLogger: React.FC = React.memo(() => {
         canSimulateCallback?: boolean;
       }>('/mpesa/stk-push', {
         method: 'POST',
+        timeoutMs: 60_000,
         body: {
           phoneNumber: cleanPhone,
           amountKsh,
@@ -378,12 +383,17 @@ export const SalesLogger: React.FC = React.memo(() => {
       });
       const canSimulate = res.canSimulateCallback ?? stkConfig?.canSimulateCallback ?? false;
       const isSandbox = res.isSandbox ?? stkConfig?.isSandbox ?? false;
+      const isSimulation = res.isSimulation ?? stkConfig?.isSimulation ?? false;
       setStkState({
         status: 'WAITING',
         requestId: res.requestId,
         canSimulateCallback: canSimulate,
         message: `${
-          isSandbox ? '[DARAJA SANDBOX] ' : ''
+          isSimulation
+            ? '[DARAJA SANDBOX • SIM] '
+            : isSandbox
+              ? '[DARAJA SANDBOX] '
+              : ''
         }Prompt sent to ${res.phoneE164} for Ksh ${res.amountKsh.toLocaleString()}. Waiting for PIN...`,
       });
     } catch (err) {

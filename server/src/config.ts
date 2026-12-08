@@ -32,6 +32,8 @@ const EnvSchema = z.object({
   DARAJA_CALLBACK_URL: z.string().optional(),
   DARAJA_CALLBACK_TOKEN: z.string().optional(),
   DARAJA_ACCOUNT_REF: z.string().default('THEGEM'),
+  DARAJA_ENFORCE_IP_ALLOWLIST: z.enum(['auto', 'true', 'false']).default('auto'),
+  DARAJA_ALLOWED_IPS: z.string().optional(),
 });
 
 export function parseCsvEnv(val?: string): string[] {

@@ -391,6 +391,9 @@ async function main() {
     DARAJA_CALLBACK_URL: process.env.DARAJA_CALLBACK_URL,
     DARAJA_CALLBACK_TOKEN: process.env.DARAJA_CALLBACK_TOKEN,
     DARAJA_ACCOUNT_REF: process.env.DARAJA_ACCOUNT_REF || 'THEGEM',
+    DARAJA_ENFORCE_IP_ALLOWLIST:
+      (process.env.DARAJA_ENFORCE_IP_ALLOWLIST as AppConfig['DARAJA_ENFORCE_IP_ALLOWLIST']) || 'auto',
+    DARAJA_ALLOWED_IPS: process.env.DARAJA_ALLOWED_IPS,
   };
 
   const clerkVerifier = createClerkTokenVerifier(config.CLERK_SECRET_KEY);

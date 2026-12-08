@@ -5,6 +5,7 @@ import { AfricasTalkingSmsProvider, ConsoleSmsProvider, SimGatewaySmsProvider } 
 import { startScheduler } from './jobs/scheduler.js';
 import { buildApp } from './app.js';
 import { ensureDay3OpeningStock } from './db/seedOpeningStock.js';
+import { getStkConfigSummary } from './routes/mpesa.js';
 
 async function main() {
   const config = loadConfig();
@@ -49,6 +50,32 @@ async function main() {
 
   await app.listen({ port: config.PORT, host: config.HOST });
   console.log(`Server listening on port ${config.PORT}`);
+
+  const stkSummary = getStkConfigSummary(config);
+  let callbackEndpoint = 'unset';
+  if (config.DARAJA_CALLBACK_URL?.trim()) {
+    try {
+      const parsedCb = new URL(config.DARAJA_CALLBACK_URL.trim());
+      callbackEndpoint = `${parsedCb.origin}${parsedCb.pathname}`;
+    } catch {
+      callbackEndpoint = 'invalid';
+    }
+  }
+  console.info(
+    '[startup] Config summary:',
+    JSON.stringify({
+      env: config.NODE_ENV,
+      smsProvider: config.SMS_PROVIDER,
+      stkMode: stkSummary.mode,
+      stkProvider: stkSummary.provider,
+      shortcode: stkSummary.shortcode,
+      transactionType: stkSummary.transactionType,
+      darajaCredentialsConfigured: stkSummary.darajaCredentialsConfigured,
+      callbackEndpoint,
+      callbackTokenConfigured: stkSummary.callbackTokenConfigured,
+      ipAllowlistEnforced: stkSummary.ipAllowlistEnforced,
+    })
+  );
 }
 
 main().catch((err) => {

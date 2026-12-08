@@ -105,6 +105,7 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
       DARAJA_SHORTCODE: '174379',
       DARAJA_TRANSACTION_TYPE: 'CustomerPayBillOnline',
       DARAJA_ACCOUNT_REF: 'THEGEM',
+      DARAJA_ENFORCE_IP_ALLOWLIST: 'auto',
     };
 
     smsProvider = new ConsoleSmsProvider();
@@ -1413,5 +1414,122 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
       .from(mpesaStkRequests)
       .where(eq(mpesaStkRequests.id, failId));
     expect(dbRow?.status).toBe('FAILED');
+  });
+
+  it('23. Daraja callback IP allowlist enforces Safaricom gateway IPs and optional DARAJA_ALLOWED_IPS', async () => {
+    const { app: securedApp } = await buildApp({
+      db,
+      config: {
+        NODE_ENV: 'test',
+        PORT: 3002,
+        HOST: '127.0.0.1',
+        DATABASE_URL: 'postgres://local-pglite/test',
+        SELLER_JWT_SECRET: 'test-seller-jwt-secret-must-be-at-least-32-chars',
+        SMS_PROVIDER: 'console',
+        AFRICASTALKING_SENDER_ID: 'THEGEM',
+        MPESA_STK_MODE: 'daraja_sandbox',
+        DARAJA_SHORTCODE: '174379',
+        DARAJA_TRANSACTION_TYPE: 'CustomerPayBillOnline',
+        DARAJA_ACCOUNT_REF: 'THEGEM',
+        DARAJA_ENFORCE_IP_ALLOWLIST: 'true',
+        DARAJA_ALLOWED_IPS: '203.0.113.55',
+      },
+      clerkVerifier: testClerkVerifier,
+      smsProvider,
+    });
+    await securedApp.ready();
+
+    try {
+      const cfgRes = await securedApp.inject({
+        method: 'GET',
+        url: '/mpesa/config',
+        headers: { authorization: `Bearer ${masterToken}` },
+      });
+      expect(cfgRes.statusCode).toBe(200);
+      expect(cfgRes.json().ipAllowlistEnforced).toBe(true);
+
+      const pushRes = await securedApp.inject({
+        method: 'POST',
+        url: '/mpesa/stk-push',
+        headers: { authorization: `Bearer ${masterToken}` },
+        payload: {
+          phoneNumber: '0712345678',
+          amountKsh: 10,
+          batchId,
+        },
+      });
+      expect(pushRes.statusCode).toBe(201);
+      const reqId = pushRes.json().requestId as string;
+      const checkoutRequestId = pushRes.json().checkoutRequestId as string;
+      const merchantRequestId = pushRes.json().merchantRequestId as string;
+
+      const callbackPayload = {
+        Body: {
+          stkCallback: {
+            MerchantRequestID: merchantRequestId,
+            CheckoutRequestID: checkoutRequestId,
+            ResultCode: 0,
+            ResultDesc: 'The service request is processed successfully.',
+            CallbackMetadata: {
+              Item: [
+                { Name: 'Amount', Value: 10 },
+                { Name: 'MpesaReceiptNumber', Value: 'ALLOW12345' },
+                { Name: 'TransactionDate', Value: 20261208121500 },
+                { Name: 'PhoneNumber', Value: 254712345678 },
+              ],
+            },
+          },
+        },
+      };
+
+      // 1. Non-allowlisted IP -> 403 CALLBACK_IP_NOT_ALLOWED
+      const blockedRes = await securedApp.inject({
+        method: 'POST',
+        url: '/mpesa/daraja-callback',
+        headers: { 'cf-connecting-ip': '198.51.100.77' },
+        payload: callbackPayload,
+      });
+      expect(blockedRes.statusCode).toBe(403);
+      expect(blockedRes.json().error).toBe('CALLBACK_IP_NOT_ALLOWED');
+
+      // 2. Official Safaricom gateway IP via cf-connecting-ip -> 200 & updates STK status
+      const safaricomRes = await securedApp.inject({
+        method: 'POST',
+        url: '/mpesa/daraja-callback',
+        headers: { 'cf-connecting-ip': '196.201.214.200' },
+        payload: callbackPayload,
+      });
+      expect(safaricomRes.statusCode).toBe(200);
+      expect(safaricomRes.json()).toEqual({ ResultCode: 0, ResultDesc: 'Accepted' });
+
+      const statusRes = await securedApp.inject({
+        method: 'GET',
+        url: `/mpesa/stk-status/${reqId}`,
+        headers: { authorization: `Bearer ${masterToken}` },
+      });
+      expect(statusRes.statusCode).toBe(200);
+      expect(statusRes.json().status).toBe('COMPLETE');
+      expect(statusRes.json().mpesaReceipt).toBe('ALLOW12345');
+
+      // 3. IPv4-mapped IPv6 Safaricom gateway IP via x-forwarded-for -> 200
+      const mappedIpv6Res = await securedApp.inject({
+        method: 'POST',
+        url: '/mpesa/daraja-callback',
+        headers: { 'x-forwarded-for': '::ffff:196.201.214.206' },
+        payload: {},
+      });
+      expect(mappedIpv6Res.statusCode).toBe(200);
+
+      // 4. Custom allowlisted IP from DARAJA_ALLOWED_IPS via true-client-ip -> 200
+      const customIpRes = await securedApp.inject({
+        method: 'POST',
+        url: '/mpesa/daraja-callback',
+        headers: { 'true-client-ip': '203.0.113.55' },
+        payload: {},
+      });
+      expect(customIpRes.statusCode).toBe(200);
+    } finally {
+      await securedApp.close();
+    }
   });
 });

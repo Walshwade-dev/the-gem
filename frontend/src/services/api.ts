@@ -120,7 +120,7 @@ export async function apiFetch<T = unknown>(
 
   const doRequest = async (reqHeaders: Record<string, string>) => {
     const controller = new AbortController();
-    const timeoutMs = options.timeoutMs ?? 30_000;
+    const timeoutMs = options.timeoutMs ?? 45_000;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;

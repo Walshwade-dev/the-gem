@@ -42,3 +42,7 @@ services:
         sync: false
       - key: DARAJA_CALLBACK_TOKEN
         sync: false
+      - key: DARAJA_ENFORCE_IP_ALLOWLIST
+        value: auto
+      - key: DARAJA_ALLOWED_IPS
+        sync: false

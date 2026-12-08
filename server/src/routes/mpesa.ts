@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, FastifyRequest } from 'fastify';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { AppConfig } from '../config.js';
+import { AppConfig, parseCsvEnv } from '../config.js';
 import { AppDb } from '../db/pool.js';
 import { mpesaStkRequests } from '../db/schema.js';
 import { ClerkTokenVerifier } from '../auth/tokens.js';
@@ -68,6 +68,67 @@ function sanitizeDarajaAccountRef(raw?: string): string {
   return cleaned || 'THEGEM';
 }
 
+export const SAFARICOM_DARAJA_ALLOWED_IPS = [
+  '196.201.214.200',
+  '196.201.214.206',
+  '196.201.213.114',
+  '196.201.214.207',
+  '196.201.214.208',
+  '196.201.213.44',
+  '196.201.212.127',
+  '196.201.212.138',
+  '196.201.212.129',
+  '196.201.212.136',
+  '196.201.212.74',
+  '196.201.212.69',
+] as const;
+
+function normalizeClientIp(raw?: string): string {
+  if (!raw) return '';
+  const first = raw.split(',')[0]?.trim() ?? '';
+  if (!first) return '';
+  const unmapped = first.replace(/^::ffff:/i, '');
+  if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(unmapped)) {
+    return unmapped.split(':')[0];
+  }
+  return unmapped;
+}
+
+function readHeaderString(val: string | string[] | undefined): string | undefined {
+  return Array.isArray(val) ? val[0] : val;
+}
+
+function resolveDarajaCallbackClientIp(request: FastifyRequest): {
+  clientIp: string;
+  source: 'cf-connecting-ip' | 'true-client-ip' | 'request.ip';
+} {
+  const cfIp = normalizeClientIp(readHeaderString(request.headers['cf-connecting-ip']));
+  if (cfIp) {
+    return { clientIp: cfIp, source: 'cf-connecting-ip' };
+  }
+  const trueClientIp = normalizeClientIp(readHeaderString(request.headers['true-client-ip']));
+  if (trueClientIp) {
+    return { clientIp: trueClientIp, source: 'true-client-ip' };
+  }
+  return { clientIp: normalizeClientIp(request.ip), source: 'request.ip' };
+}
+
+function isDarajaIpAllowlistEnforced(config: AppConfig): boolean {
+  const setting = config.DARAJA_ENFORCE_IP_ALLOWLIST ?? 'auto';
+  if (setting === 'true') return true;
+  if (setting === 'false') return false;
+  return config.NODE_ENV === 'production';
+}
+
+function getAllowedDarajaCallbackIps(config: AppConfig): Set<string> {
+  const allowed = new Set<string>(SAFARICOM_DARAJA_ALLOWED_IPS);
+  for (const entry of parseCsvEnv(config.DARAJA_ALLOWED_IPS)) {
+    const norm = normalizeClientIp(entry);
+    if (norm) allowed.add(norm);
+  }
+  return allowed;
+}
+
 function isFetchTimeoutError(err: unknown): boolean {
   return (
     err instanceof Error &&
@@ -96,6 +157,9 @@ export function getStkConfigSummary(config: AppConfig) {
       config.DARAJA_CALLBACK_URL?.trim()
   );
 
+  const ipAllowlistEnforced = isDarajaIpAllowlistEnforced(config);
+  const callbackTokenConfigured = Boolean(config.DARAJA_CALLBACK_TOKEN?.trim());
+
   if (mode === 'daraja_production') {
     return {
       mode,
@@ -107,6 +171,8 @@ export function getStkConfigSummary(config: AppConfig) {
       shortcode,
       transactionType,
       configured: darajaCredentialsConfigured,
+      ipAllowlistEnforced,
+      callbackTokenConfigured,
     };
   }
 
@@ -120,6 +186,8 @@ export function getStkConfigSummary(config: AppConfig) {
     shortcode,
     transactionType,
     configured: true,
+    ipAllowlistEnforced,
+    callbackTokenConfigured,
   };
 }
 
@@ -358,10 +426,14 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
       ResponseCode?: string;
       ResponseDescription?: string;
       CustomerMessage?: string;
+      errorCode?: string;
       errorMessage?: string;
     };
 
     if (!upstream.ok || (data.ResponseCode && data.ResponseCode !== '0')) {
+      console.warn(
+        `[daraja-stk] Upstream rejected status=${upstream.status} mode=${cfg.mode} shortcode=${shortcode} code=${data.errorCode ?? data.ResponseCode ?? 'n/a'} msg=${data.errorMessage ?? data.ResponseDescription ?? 'n/a'}`
+      );
       const statusReason =
         upstream.status === 401
           ? 'Invalid Daraja OAuth credentials (401)'
@@ -416,6 +488,10 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
         status: 'PENDING',
       },
     });
+
+    console.info(
+      `[daraja-stk] Initiated provider=${cfg.provider} checkoutRequestId=${checkoutRequestId} amountKsh=${amountKsh}`
+    );
 
     return reply.code(201).send({
       requestId: created.id,
@@ -682,10 +758,22 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
 
   // POST /mpesa/daraja-callback — Public webhook URL for Safaricom Daraja STK Push callbacks
   app.post('/mpesa/daraja-callback', async (request, reply) => {
+    const { clientIp, source } = resolveDarajaCallbackClientIp(request);
+
+    if (isDarajaIpAllowlistEnforced(config) && !getAllowedDarajaCallbackIps(config).has(clientIp)) {
+      console.warn(
+        `[daraja-callback] Rejected non-allowlisted IP clientIp=${clientIp || 'unknown'} source=${source}`
+      );
+      return reply.code(403).send({ error: 'CALLBACK_IP_NOT_ALLOWED' });
+    }
+
     const expectedToken = config.DARAJA_CALLBACK_TOKEN?.trim();
     if (expectedToken) {
       const provided = (request.query as { token?: string } | undefined)?.token;
       if (!provided || provided !== expectedToken) {
+        console.warn(
+          `[daraja-callback] Rejected invalid callback token clientIp=${clientIp || 'unknown'}`
+        );
         return reply.code(403).send({ error: 'INVALID_CALLBACK_TOKEN' });
       }
     }
@@ -706,6 +794,7 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
 
     const cb = payload?.Body?.stkCallback;
     const checkoutId = cb?.CheckoutRequestID;
+    let matched = false;
     if (checkoutId) {
       const [existing] = await db
         .select()
@@ -714,6 +803,7 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
         .limit(1);
 
       if (existing) {
+        matched = true;
         const resultCode = cb.ResultCode ?? -1;
         const receiptItem = cb.CallbackMetadata?.Item?.find(
           (i) => i.Name === 'MpesaReceiptNumber'
@@ -751,6 +841,10 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
         });
       }
     }
+
+    console.info(
+      `[daraja-callback] Accepted clientIp=${clientIp || 'unknown'} source=${source} checkoutRequestId=${checkoutId ?? 'none'} resultCode=${cb?.ResultCode ?? 'n/a'} matched=${matched}`
+    );
 
     return reply.code(200).send({ ResultCode: 0, ResultDesc: 'Accepted' });
   });
