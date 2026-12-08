@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
 import { FastifyInstance } from 'fastify';
@@ -1530,6 +1530,119 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
       expect(customIpRes.statusCode).toBe(200);
     } finally {
       await securedApp.close();
+    }
+  });
+
+  it('24. Daraja STK Query logs and returns Safaricom ResultCode/ResultDesc on /mpesa/stk-status/:id and /mpesa/stk-query', async () => {
+    const { app: darajaApp } = await buildApp({
+      db,
+      config: {
+        NODE_ENV: 'test',
+        PORT: 3003,
+        HOST: '127.0.0.1',
+        DATABASE_URL: 'postgres://local-pglite/test',
+        SELLER_JWT_SECRET: 'test-seller-jwt-secret-must-be-at-least-32-chars',
+        SMS_PROVIDER: 'console',
+        AFRICASTALKING_SENDER_ID: 'THEGEM',
+        MPESA_STK_MODE: 'daraja_sandbox',
+        DARAJA_CONSUMER_KEY: 'test-key-24',
+        DARAJA_CONSUMER_SECRET: 'test-secret-24',
+        DARAJA_SHORTCODE: '174379',
+        DARAJA_TRANSACTION_TYPE: 'CustomerPayBillOnline',
+        DARAJA_PASSKEY: 'test-passkey-24',
+        DARAJA_CALLBACK_URL: 'https://the-gem.onrender.com/mpesa/daraja-callback',
+        DARAJA_ACCOUNT_REF: 'THEGEM',
+        DARAJA_ENFORCE_IP_ALLOWLIST: 'false',
+      },
+      clerkVerifier: testClerkVerifier,
+      smsProvider,
+    });
+    await darajaApp.ready();
+
+    let queryCalls = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/oauth/v1/generate')) {
+        return new Response(
+          JSON.stringify({ access_token: 'mock-token-24', expires_in: '3599' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/mpesa/stkpush/v1/processrequest')) {
+        return new Response(
+          JSON.stringify({
+            MerchantRequestID: 'm-24',
+            CheckoutRequestID: 'ws_CO_TEST_24',
+            ResponseCode: '0',
+            ResponseDescription: 'Success. Request accepted for processing',
+            CustomerMessage: 'Success. Request accepted for processing',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/mpesa/stkpushquery/v1/query')) {
+        queryCalls += 1;
+        if (queryCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              ResponseCode: '0',
+              ResultCode: '1037',
+              ResultDesc: 'DS timeout user cannot be reached',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ResponseCode: '0',
+            ResultCode: '1032',
+            ResultDesc: 'Request cancelled by user',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL in Test 24: ${url}`);
+    });
+
+    try {
+      const pushRes = await darajaApp.inject({
+        method: 'POST',
+        url: '/mpesa/stk-push',
+        headers: { authorization: `Bearer ${masterToken}` },
+        payload: {
+          phoneNumber: '0712345678',
+          amountKsh: 1,
+          batchId,
+        },
+      });
+      expect(pushRes.statusCode).toBe(201);
+      expect(pushRes.json().provider).toBe('DARAJA_SANDBOX');
+      expect(pushRes.json().checkoutRequestId).toBe('ws_CO_TEST_24');
+      const reqId = pushRes.json().requestId as string;
+
+      const statusRes = await darajaApp.inject({
+        method: 'GET',
+        url: `/mpesa/stk-status/${reqId}`,
+        headers: { authorization: `Bearer ${masterToken}` },
+      });
+      expect(statusRes.statusCode).toBe(200);
+      expect(statusRes.json().status).toBe('FAILED');
+      expect(statusRes.json().failedCode).toBe('1037');
+      expect(statusRes.json().failedReason).toBe('DS timeout user cannot be reached');
+      expect(statusRes.json().queryResultCode).toBe('1037');
+
+      const directQueryRes = await darajaApp.inject({
+        method: 'POST',
+        url: '/mpesa/stk-query',
+        headers: { authorization: `Bearer ${masterToken}` },
+        payload: { checkoutRequestId: 'ws_CO_TEST_24' },
+      });
+      expect(directQueryRes.statusCode).toBe(200);
+      expect(directQueryRes.json().resultCode).toBe('1032');
+      expect(directQueryRes.json().resultDesc).toBe('Request cancelled by user');
+    } finally {
+      fetchSpy.mockRestore();
+      await darajaApp.close();
     }
   });
 });
