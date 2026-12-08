@@ -339,6 +339,25 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
     sellerJwtSecret: config.SELLER_JWT_SECRET,
   });
 
+  type StkQueryThrottleEntry = {
+    inFlight: boolean;
+    nextAllowedAtMs: number;
+    updatedAtMs: number;
+  };
+  const stkQueryThrottleState = new Map<string, StkQueryThrottleEntry>();
+  const initialQueryDelayMs = config.NODE_ENV === 'test' ? 0 : 8_000;
+  const minQueryIntervalMs = config.NODE_ENV === 'test' ? 0 : 8_000;
+  const rateLimitBackoffMs = 15_000;
+
+  const pruneThrottleState = (now: number) => {
+    if (stkQueryThrottleState.size <= 200) return;
+    for (const [key, val] of stkQueryThrottleState) {
+      if (!val.inFlight && now - val.updatedAtMs > 10 * 60_000) {
+        stkQueryThrottleState.delete(key);
+      }
+    }
+  };
+
   // GET /mpesa/config — Returns active Safaricom Daraja STK Push mode & sandbox/simulation state
   app.get('/mpesa/config', { preHandler: [authenticate] }, async (_request, reply) => {
     return reply.send(getStkConfigSummary(config));
@@ -615,6 +634,7 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
 
     const caps = getProviderCapabilities(row.provider);
     const activeCfg = getStkConfigSummary(config);
+    let queryThrottled = false;
     let queryTelemetry:
       | {
           queryResultCode: string | null;
@@ -632,81 +652,116 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
       config.DARAJA_CONSUMER_SECRET?.trim() &&
       config.DARAJA_PASSKEY?.trim()
     ) {
-      try {
-        const queryRes = await queryDarajaStkStatus({
-          mode: row.provider === 'DARAJA_SANDBOX' ? 'daraja_sandbox' : 'daraja_production',
-          checkoutRequestId: row.invoiceId,
-          config,
-        });
-        queryTelemetry = {
-          queryResultCode: queryRes.resultCode ?? null,
-          queryResultDesc: queryRes.resultDesc,
-          queryErrorCode: queryRes.errorCode,
-          queryErrorMessage: queryRes.errorMessage,
+      const checkoutId = row.invoiceId;
+      const now = Date.now();
+      const createdAtMs = row.createdAt instanceof Date ? row.createdAt.getTime() : now;
+      const existingEntry = stkQueryThrottleState.get(checkoutId);
+      const inGraceWindow = initialQueryDelayMs > 0 && now - createdAtMs < initialQueryDelayMs;
+      const inCooldown = existingEntry ? now < existingEntry.nextAllowedAtMs : false;
+
+      if (existingEntry?.inFlight || inGraceWindow || inCooldown) {
+        queryThrottled = true;
+      } else {
+        pruneThrottleState(now);
+        const activeEntry: StkQueryThrottleEntry = {
+          inFlight: true,
+          nextAllowedAtMs: now + minQueryIntervalMs,
+          updatedAtMs: now,
         };
+        stkQueryThrottleState.set(checkoutId, activeEntry);
 
-        if (queryRes.ok) {
-          const rc = queryRes.resultCode;
-          if (rc === '0') {
-            const [updated] = await db
-              .update(mpesaStkRequests)
-              .set({
-                status: 'COMPLETE',
-                mpesaReceipt: queryRes.mpesaReceipt ?? row.mpesaReceipt,
-                rawResponse: queryRes.raw,
-                updatedAt: new Date(),
-              })
-              .where(eq(mpesaStkRequests.id, row.id))
-              .returning();
+        try {
+          const queryRes = await queryDarajaStkStatus({
+            mode: row.provider === 'DARAJA_SANDBOX' ? 'daraja_sandbox' : 'daraja_production',
+            checkoutRequestId: checkoutId,
+            config,
+          });
+          queryTelemetry = {
+            queryResultCode: queryRes.resultCode ?? null,
+            queryResultDesc: queryRes.resultDesc,
+            queryErrorCode: queryRes.errorCode,
+            queryErrorMessage: queryRes.errorMessage,
+          };
 
-            return reply.send({
-              requestId: updated.id,
-              checkoutRequestId: updated.invoiceId,
-              invoiceId: updated.invoiceId,
-              status: updated.status,
-              mpesaReceipt: updated.mpesaReceipt,
-              failedCode: updated.failedCode,
-              failedReason: updated.failedReason,
-              phoneE164: updated.phoneE164,
-              amountKsh: Math.round(updated.amountCents / 100),
-              mode: activeCfg.mode,
-              ...caps,
-              ...queryTelemetry,
-            });
+          if (queryRes.httpStatus === 429) {
+            activeEntry.nextAllowedAtMs = Date.now() + rateLimitBackoffMs;
+            console.warn(
+              `[daraja-stk-query] Backing off ${rateLimitBackoffMs}ms after HTTP 429 checkoutRequestId=${checkoutId}`
+            );
+          } else if (queryRes.ok) {
+            const rc = queryRes.resultCode;
+            if (rc === '0') {
+              stkQueryThrottleState.delete(checkoutId);
+              const [updated] = await db
+                .update(mpesaStkRequests)
+                .set({
+                  status: 'COMPLETE',
+                  mpesaReceipt: queryRes.mpesaReceipt ?? row.mpesaReceipt,
+                  rawResponse: queryRes.raw,
+                  updatedAt: new Date(),
+                })
+                .where(eq(mpesaStkRequests.id, row.id))
+                .returning();
+
+              return reply.send({
+                requestId: updated.id,
+                checkoutRequestId: updated.invoiceId,
+                invoiceId: updated.invoiceId,
+                status: updated.status,
+                mpesaReceipt: updated.mpesaReceipt,
+                failedCode: updated.failedCode,
+                failedReason: updated.failedReason,
+                phoneE164: updated.phoneE164,
+                amountKsh: Math.round(updated.amountCents / 100),
+                mode: activeCfg.mode,
+                ...caps,
+                queryThrottled,
+                ...queryTelemetry,
+              });
+            }
+            if (rc && rc !== '500.001.1001' && rc !== '500.001.1000') {
+              stkQueryThrottleState.delete(checkoutId);
+              const [updated] = await db
+                .update(mpesaStkRequests)
+                .set({
+                  status: 'FAILED',
+                  failedCode: rc,
+                  failedReason: queryRes.resultDesc ?? 'M-Pesa request failed',
+                  rawResponse: queryRes.raw,
+                  updatedAt: new Date(),
+                })
+                .where(eq(mpesaStkRequests.id, row.id))
+                .returning();
+
+              return reply.send({
+                requestId: updated.id,
+                checkoutRequestId: updated.invoiceId,
+                invoiceId: updated.invoiceId,
+                status: updated.status,
+                mpesaReceipt: updated.mpesaReceipt,
+                failedCode: updated.failedCode,
+                failedReason: updated.failedReason,
+                phoneE164: updated.phoneE164,
+                amountKsh: Math.round(updated.amountCents / 100),
+                mode: activeCfg.mode,
+                ...caps,
+                queryThrottled,
+                ...queryTelemetry,
+              });
+            }
+            activeEntry.nextAllowedAtMs = Date.now() + minQueryIntervalMs;
+          } else {
+            activeEntry.nextAllowedAtMs = Date.now() + minQueryIntervalMs;
           }
-          if (rc && rc !== '500.001.1001' && rc !== '500.001.1000') {
-            const [updated] = await db
-              .update(mpesaStkRequests)
-              .set({
-                status: 'FAILED',
-                failedCode: rc,
-                failedReason: queryRes.resultDesc ?? 'M-Pesa request failed',
-                rawResponse: queryRes.raw,
-                updatedAt: new Date(),
-              })
-              .where(eq(mpesaStkRequests.id, row.id))
-              .returning();
-
-            return reply.send({
-              requestId: updated.id,
-              checkoutRequestId: updated.invoiceId,
-              invoiceId: updated.invoiceId,
-              status: updated.status,
-              mpesaReceipt: updated.mpesaReceipt,
-              failedCode: updated.failedCode,
-              failedReason: updated.failedReason,
-              phoneE164: updated.phoneE164,
-              amountKsh: Math.round(updated.amountCents / 100),
-              mode: activeCfg.mode,
-              ...caps,
-              ...queryTelemetry,
-            });
-          }
+        } catch (err) {
+          activeEntry.nextAllowedAtMs = Date.now() + minQueryIntervalMs;
+          console.warn(
+            `[daraja-stk-query] Query exception checkoutRequestId=${checkoutId} err=${err instanceof Error ? err.message : String(err)}`
+          );
+        } finally {
+          activeEntry.inFlight = false;
+          activeEntry.updatedAtMs = Date.now();
         }
-      } catch (err) {
-        console.warn(
-          `[daraja-stk-query] Query exception checkoutRequestId=${row.invoiceId} err=${err instanceof Error ? err.message : String(err)}`
-        );
       }
     }
 
@@ -722,6 +777,7 @@ export async function registerMpesaRoutes(app: FastifyInstance, deps: MpesaRoute
       amountKsh: Math.round(row.amountCents / 100),
       mode: activeCfg.mode,
       ...caps,
+      queryThrottled,
       ...(queryTelemetry ?? {}),
     });
   });

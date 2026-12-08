@@ -1645,4 +1645,182 @@ describe('Phase 2A Backend Acceptance Tests (18/18)', () => {
       await darajaApp.close();
     }
   });
+
+  it('25. Daraja STK Query throttles concurrent polls, backs off after HTTP 429, and enforces initial grace window in production', async () => {
+    // Part A: In-flight deduplication + HTTP 429 backoff
+    const { app: testApp } = await buildApp({
+      db,
+      config: {
+        NODE_ENV: 'test',
+        PORT: 3004,
+        HOST: '127.0.0.1',
+        DATABASE_URL: 'postgres://local-pglite/test',
+        SELLER_JWT_SECRET: 'test-seller-jwt-secret-must-be-at-least-32-chars',
+        SMS_PROVIDER: 'console',
+        AFRICASTALKING_SENDER_ID: 'THEGEM',
+        MPESA_STK_MODE: 'daraja_sandbox',
+        DARAJA_CONSUMER_KEY: 'test-key-25a',
+        DARAJA_CONSUMER_SECRET: 'test-secret-25a',
+        DARAJA_SHORTCODE: '174379',
+        DARAJA_TRANSACTION_TYPE: 'CustomerPayBillOnline',
+        DARAJA_PASSKEY: 'test-passkey-25a',
+        DARAJA_CALLBACK_URL: 'https://the-gem.onrender.com/mpesa/daraja-callback',
+        DARAJA_ACCOUNT_REF: 'THEGEM',
+        DARAJA_ENFORCE_IP_ALLOWLIST: 'false',
+      },
+      clerkVerifier: testClerkVerifier,
+      smsProvider,
+    });
+    await testApp.ready();
+
+    let queryCallCount = 0;
+    const fetchSpyA = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/oauth/v1/generate')) {
+        return new Response(
+          JSON.stringify({ access_token: 'mock-token-25a', expires_in: '3599' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/mpesa/stkpush/v1/processrequest')) {
+        return new Response(
+          JSON.stringify({
+            MerchantRequestID: 'm-25a',
+            CheckoutRequestID: 'ws_CO_TEST_25A',
+            ResponseCode: '0',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/mpesa/stkpushquery/v1/query')) {
+        queryCallCount += 1;
+        await new Promise((r) => setTimeout(r, 60));
+        return new Response(JSON.stringify({}), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch URL in Test 25A: ${url}`);
+    });
+
+    try {
+      const pushRes = await testApp.inject({
+        method: 'POST',
+        url: '/mpesa/stk-push',
+        headers: { authorization: `Bearer ${masterToken}` },
+        payload: { phoneNumber: '0712345678', amountKsh: 1, batchId },
+      });
+      expect(pushRes.statusCode).toBe(201);
+      const reqId = pushRes.json().requestId as string;
+
+      // Two concurrent polls should invoke Daraja query only once
+      const [poll1, poll2] = await Promise.all([
+        testApp.inject({
+          method: 'GET',
+          url: `/mpesa/stk-status/${reqId}`,
+          headers: { authorization: `Bearer ${masterToken}` },
+        }),
+        testApp.inject({
+          method: 'GET',
+          url: `/mpesa/stk-status/${reqId}`,
+          headers: { authorization: `Bearer ${masterToken}` },
+        }),
+      ]);
+      expect(poll1.statusCode).toBe(200);
+      expect(poll2.statusCode).toBe(200);
+      expect(queryCallCount).toBe(1);
+      expect([poll1.json().queryThrottled, poll2.json().queryThrottled]).toContain(true);
+
+      // Immediate third poll should still be backed off after the HTTP 429 response
+      const poll3 = await testApp.inject({
+        method: 'GET',
+        url: `/mpesa/stk-status/${reqId}`,
+        headers: { authorization: `Bearer ${masterToken}` },
+      });
+      expect(poll3.statusCode).toBe(200);
+      expect(poll3.json().status).toBe('PENDING');
+      expect(poll3.json().queryThrottled).toBe(true);
+      expect(queryCallCount).toBe(1);
+    } finally {
+      fetchSpyA.mockRestore();
+      await testApp.close();
+    }
+
+    // Part B: Initial 8s grace window in production
+    const { app: prodApp } = await buildApp({
+      db,
+      config: {
+        NODE_ENV: 'production',
+        PORT: 3005,
+        HOST: '127.0.0.1',
+        DATABASE_URL: 'postgres://local-pglite/test',
+        SELLER_JWT_SECRET: 'test-seller-jwt-secret-must-be-at-least-32-chars',
+        SMS_PROVIDER: 'console',
+        AFRICASTALKING_SENDER_ID: 'THEGEM',
+        MPESA_STK_MODE: 'daraja_sandbox',
+        DARAJA_CONSUMER_KEY: 'test-key-25b',
+        DARAJA_CONSUMER_SECRET: 'test-secret-25b',
+        DARAJA_SHORTCODE: '174379',
+        DARAJA_TRANSACTION_TYPE: 'CustomerPayBillOnline',
+        DARAJA_PASSKEY: 'test-passkey-25b',
+        DARAJA_CALLBACK_URL: 'https://the-gem.onrender.com/mpesa/daraja-callback',
+        DARAJA_ACCOUNT_REF: 'THEGEM',
+        DARAJA_ENFORCE_IP_ALLOWLIST: 'false',
+      },
+      clerkVerifier: testClerkVerifier,
+      smsProvider,
+    });
+    await prodApp.ready();
+
+    let prodQueryCallCount = 0;
+    const fetchSpyB = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/oauth/v1/generate')) {
+        return new Response(
+          JSON.stringify({ access_token: 'mock-token-25b', expires_in: '3599' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/mpesa/stkpush/v1/processrequest')) {
+        return new Response(
+          JSON.stringify({
+            MerchantRequestID: 'm-25b',
+            CheckoutRequestID: 'ws_CO_TEST_25B',
+            ResponseCode: '0',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/mpesa/stkpushquery/v1/query')) {
+        prodQueryCallCount += 1;
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL in Test 25B: ${url}`);
+    });
+
+    try {
+      const prodPushRes = await prodApp.inject({
+        method: 'POST',
+        url: '/mpesa/stk-push',
+        headers: { authorization: `Bearer ${masterToken}` },
+        payload: { phoneNumber: '0712345678', amountKsh: 1, batchId },
+      });
+      expect(prodPushRes.statusCode).toBe(201);
+      expect(prodPushRes.json().checkoutRequestId).toBe('ws_CO_TEST_25B');
+      const prodReqId = prodPushRes.json().requestId as string;
+
+      const immediatePoll = await prodApp.inject({
+        method: 'GET',
+        url: `/mpesa/stk-status/${prodReqId}`,
+        headers: { authorization: `Bearer ${masterToken}` },
+      });
+      expect(immediatePoll.statusCode).toBe(200);
+      expect(immediatePoll.json().status).toBe('PENDING');
+      expect(immediatePoll.json().queryThrottled).toBe(true);
+      expect(prodQueryCallCount).toBe(0);
+    } finally {
+      fetchSpyB.mockRestore();
+      await prodApp.close();
+    }
+  });
 });

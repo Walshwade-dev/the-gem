@@ -220,10 +220,12 @@ export const SalesLogger: React.FC = React.memo(() => {
   useEffect(() => {
     if (stkState.status !== 'WAITING' || !stkState.requestId) return;
     let cancelled = false;
+    let inFlight = false;
     let attempts = 0;
 
     const timer = setInterval(async () => {
-      if (cancelled) return;
+      if (cancelled || inFlight) return;
+      inFlight = true;
       attempts += 1;
       try {
         const res = await apiFetch<{
@@ -271,6 +273,8 @@ export const SalesLogger: React.FC = React.memo(() => {
             message: 'Could not verify STK status. Check SMS or retry.',
           });
         }
+      } finally {
+        inFlight = false;
       }
     }, 3000);
 
